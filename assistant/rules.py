@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import os
 import tempfile
+import threading
 from typing import Any, Dict, Optional
+
+from .config import _quarantine
 
 DEFAULT_EXTENSIONS: Dict[str, list] = {
     "图片": [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".svg", ".tif",
@@ -35,31 +37,46 @@ class RuleManager:
         if rules_path is None:
             rules_path = os.path.join(os.path.expanduser("~"), ".desktop_assistant", "rules.json")
         self.rules_path = rules_path
+        self._lock = threading.RLock()
         self.rules: Dict[str, Any] = {
-            "categories": {name: {"extensions": exts, "folder": name, "enabled": True}
+            "categories": {name: {"extensions": list(exts), "folder": name, "enabled": True}
                            for name, exts in DEFAULT_EXTENSIONS.items()},
             "ignore": {name: True for name in PROTECTED_NAMES},
         }
         self.load()
 
     def load(self) -> None:
-        if not os.path.exists(self.rules_path):
-            self.save()
-            return
-        try:
-            with open(self.rules_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            self.save()
-            return
-        if isinstance(data, dict):
-            self.rules["categories"].update(data.get("categories") or {})
-            self.rules["ignore"].update(data.get("ignore") or {})
+        with self._lock:
+            if not os.path.exists(self.rules_path):
+                self._save_unlocked()
+                return
+            try:
+                with open(self.rules_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except json.JSONDecodeError:
+                _quarantine(self.rules_path)
+                self._save_unlocked()
+                return
+            except OSError:
+                return
+            if isinstance(data, dict):
+                # 深合并：自定义分类缺键时用默认值补齐，避免 classify 时 KeyError
+                stored_cats = data.get("categories") or {}
+                if isinstance(stored_cats, dict):
+                    for name, cat in stored_cats.items():
+                        if isinstance(cat, dict):
+                            base = self.rules["categories"].get(name) or {
+                                "extensions": [], "folder": name, "enabled": True}
+                            merged = dict(base)
+                            merged.update(cat)
+                            self.rules["categories"][name] = merged
+                stored_ignore = data.get("ignore") or {}
+                if isinstance(stored_ignore, dict):
+                    self.rules["ignore"].update(stored_ignore)
 
-    def save(self) -> None:
-        parent = os.path.dirname(self.rules_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
+    def _save_unlocked(self) -> None:
+        parent = os.path.dirname(self.rules_path) or "."
+        os.makedirs(parent, exist_ok=True)
         tmp_fd, tmp = tempfile.mkstemp(dir=parent, suffix=".tmp")
         try:
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
@@ -72,19 +89,27 @@ class RuleManager:
                 pass
             raise
 
+    def save(self) -> None:
+        with self._lock:
+            self._save_unlocked()
+
     def get_enabled_categories(self) -> Dict[str, Dict]:
-        return {n: c for n, c in self.rules["categories"].items() if c.get("enabled", True)}
+        with self._lock:
+            return {n: dict(c) for n, c in self.rules["categories"].items()
+                    if c.get("enabled", True)}
 
     def get_ignore_names(self) -> set:
-        return {n.lower() for n, v in self.rules["ignore"].items() if v}
+        with self._lock:
+            return {n.lower() for n, v in self.rules["ignore"].items() if v}
 
     def classify(self, filename: str) -> Optional[str]:
         ext = os.path.splitext(filename)[1].lower()
         for name, cat in self.get_enabled_categories().items():
-            if ext in cat["extensions"]:
+            if ext in (cat.get("extensions") or []):
                 return name
         return None
 
     def set_categories(self, categories: Dict[str, Dict]) -> None:
-        self.rules["categories"] = categories
-        self.save()
+        with self._lock:
+            self.rules["categories"] = categories
+            self._save_unlocked()

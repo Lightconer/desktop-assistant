@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import json
-import os
 from typing import List
 
 from PySide6.QtCore import Qt
@@ -18,22 +16,21 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from ..todo_store import TodoStore
 from .base_widget import BaseWidget
 
 
 class TodoWidget(BaseWidget):
     def __init__(self, todo_path: str = "", key: str = "todo", parent=None):
         super().__init__(key, "事项清单", parent)
-        if not todo_path:
-            base = os.path.join(os.path.expanduser("~"), ".desktop_assistant")
-            os.makedirs(base, exist_ok=True)
-            todo_path = os.path.join(base, "todo.json")
-        self.todo_path = todo_path
+        self.store = TodoStore.for_path(todo_path)
+        self.todo_path = self.store.path
         self.items: List[dict] = []
+        self._rendering = False
         self.setFixedSize(248, 300)
         self._build_ui()
-        self.load()
-        self._render()
+        self._sync_from_store()
+        self.store.subscribe(self._sync_from_store)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -79,10 +76,8 @@ class TodoWidget(BaseWidget):
         text = self.input.text().strip()
         if not text:
             return
-        self.items.append({"text": text, "done": False})
         self.input.clear()
-        self.save()
-        self._render()
+        self.store.add(text)   # 广播后两个视图同步刷新
 
     def _add_list_row(self, idx: int) -> None:
         item_data = self.items[idx]
@@ -93,42 +88,30 @@ class TodoWidget(BaseWidget):
         self.list.addItem(item)
 
     def _on_item_changed(self, item: QListWidgetItem) -> None:
+        if self._rendering:
+            return
         idx = self.list.row(item)
         if 0 <= idx < len(self.items):
-            self.items[idx]["done"] = bool(item.checkState() == Qt.CheckState.Checked)
-            self.save()
-            self._update_count()
+            self.store.set_done(idx, item.checkState() == Qt.CheckState.Checked)
 
     def _update_count(self) -> None:
         left = sum(1 for it in self.items if not it["done"])
         self.count_label.setText(f"待办 {left} · 共 {len(self.items)}")
 
     def _render(self) -> None:
-        self.list.clear()
-        for i in range(len(self.items)):
-            self._add_list_row(i)
-        self._update_count()
-
-    def load(self) -> None:
-        if not os.path.exists(self.todo_path):
-            return
+        self._rendering = True
         try:
-            with open(self.todo_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, list):
-                self.items = [{"text": str(d.get("text", "")), "done": bool(d.get("done", False))}
-                              for d in data if d.get("text")]
-        except (json.JSONDecodeError, OSError):
-            self.items = []
+            self.list.clear()
+            for i in range(len(self.items)):
+                self._add_list_row(i)
+            self._update_count()
+        finally:
+            self._rendering = False
 
-    def save(self) -> None:
-        # 原子写入：先写临时文件再替换，异常断电不损坏现有待办
-        try:
-            import tempfile
-            tmp_fd, tmp = tempfile.mkstemp(
-                dir=os.path.dirname(self.todo_path) or ".", suffix=".tmp")
-            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-                json.dump(self.items, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.todo_path)
-        except OSError:
-            pass
+    def _sync_from_store(self) -> None:
+        self.items = self.store.snapshot()
+        self._render()
+
+    def closeEvent(self, event) -> None:
+        self.store.unsubscribe(self._sync_from_store)
+        super().closeEvent(event)

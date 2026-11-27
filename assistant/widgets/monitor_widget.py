@@ -6,7 +6,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QLabel, QVBoxLayout
 
-from ..monitor import SystemMonitor
+from ..monitor import shared_monitor
 from .base_widget import BaseWidget
 
 
@@ -14,7 +14,7 @@ class MonitorWidget(BaseWidget):
     def __init__(self, key: str = "monitor", parent=None):
         super().__init__(key, "系统监控", parent)
         self.setFixedSize(210, 120)
-        self.monitor = SystemMonitor()
+        self.monitor = shared_monitor()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, 12)

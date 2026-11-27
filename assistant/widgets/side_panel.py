@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 
 from ..lunar import solar_to_lunar
 from ..rules import RuleManager
+from ..todo_store import TodoStore
 from .base_widget import BaseWidget
 
 PANEL_REFRESH_MS = 30 * 1000          # 桌面文件自动刷新间隔
@@ -91,19 +92,22 @@ class SidePanel(BaseWidget):
         super().__init__(key, "桌面助手", parent)
         self.desktop_dir = desktop_dir
         self.rules = rules
-        if not todo_path:
-            base = os.path.join(os.path.expanduser("~"), ".desktop_assistant")
-            os.makedirs(base, exist_ok=True)
-            todo_path = os.path.join(base, "todo.json")
-        self.todo_path = todo_path
+        self.store = TodoStore.for_path(todo_path)
+        self.todo_path = self.store.path
         self._todo_items: List[dict] = []
+        self._rendering_todo = False
         self._eye_on = False
         self._icon_provider = QFileIconProvider()
+        # 农历/运势一天只算一次，避免每秒定时器重复换算
+        self._lunar_cache: Tuple[str, str, str] = ("", "", "")
+        # 桌面文件速览指纹：内容未变则跳过 30 秒周期的全量重建与图标加载
+        self._file_fingerprint: Optional[Tuple] = None
+        self._icon_cache: Dict[str, object] = {}
 
         self.setFixedSize(340, 660)
         self._build_ui()
-        self._load_todo()
-        self._render_todo()
+        self._sync_todo()
+        self.store.subscribe(self._sync_todo)
 
         self._clock_timer = QTimer(self)
         self._clock_timer.timeout.connect(self._tick_clock)
@@ -217,15 +221,18 @@ class SidePanel(BaseWidget):
     def _tick_clock(self) -> None:
         now = time.localtime()
         self.time_label.setText(time.strftime("%H:%M:%S", now))
-        lunar = solar_to_lunar(now.tm_year, now.tm_mon, now.tm_mday)
-        lunar_txt = ""
-        if lunar:
-            lunar_txt = f"{lunar.ganzhi_year}{lunar.zodiac}·{lunar.month_name}{lunar.day_name}"
-        date_txt = (f"{now.tm_mon}月{now.tm_mday}日 星期{WEEKDAY_CN[now.tm_wday]}"
-                    + (f"  {lunar_txt}" if lunar_txt else ""))
-        self.date_label.setText(date_txt)
-        level, _tip = fortune_for_date(time.strftime("%Y-%m-%d", now))
-        self.fortune_label.setText(f"{level} · 今日运势 ›")
+        date_key = f"{now.tm_year:04d}-{now.tm_mon:02d}-{now.tm_mday:02d}"
+        if date_key != self._lunar_cache[0]:
+            lunar = solar_to_lunar(now.tm_year, now.tm_mon, now.tm_mday)
+            lunar_txt = ""
+            if lunar:
+                lunar_txt = f"{lunar.ganzhi_year}{lunar.zodiac}·{lunar.month_name}{lunar.day_name}"
+            level, _tip = fortune_for_date(date_key)
+            self._lunar_cache = (date_key, lunar_txt, level)
+        self.date_label.setText(
+            f"{now.tm_mon}月{now.tm_mday}日 星期{WEEKDAY_CN[now.tm_wday]}"
+            + (f"  {self._lunar_cache[1]}" if self._lunar_cache[1] else ""))
+        self.fortune_label.setText(f"{self._lunar_cache[2]} · 今日运势 ›")
 
     def _show_fortune_detail(self) -> None:
         level, tip = fortune_for_date(time.strftime("%Y-%m-%d"))
@@ -268,64 +275,54 @@ class SidePanel(BaseWidget):
         QMessageBox.information(self, "健康护眼", "已连续用眼 45 分钟，建议远眺休息片刻。")
 
     # ------------------------------------------------------------------ 待办
-    def _load_todo(self) -> None:
-        import json
-        if not os.path.exists(self.todo_path):
-            return
-        try:
-            with open(self.todo_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, list):
-                self._todo_items = [{"text": str(d.get("text", "")),
-                                     "done": bool(d.get("done", False))}
-                                    for d in data if d.get("text")]
-        except (OSError, ValueError):
-            self._todo_items = []
-
-    def _save_todo(self) -> None:
-        import json
-        import tempfile
-        try:
-            tmp_fd, tmp = tempfile.mkstemp(
-                dir=os.path.dirname(self.todo_path) or ".", suffix=".tmp")
-            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-                json.dump(self._todo_items, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.todo_path)
-        except OSError:
-            pass
+    def _sync_todo(self) -> None:
+        """共享存储变更时刷新视图（与事项清单双向同步）。"""
+        self._todo_items = self.store.snapshot()
+        self._render_todo()
 
     def _add_todo(self) -> None:
         text = self.todo_input.text().strip()
         if not text:
             return
-        self._todo_items.append({"text": text, "done": False})
         self.todo_input.clear()
-        self._save_todo()
-        self._render_todo()
+        self.store.add(text)
 
     def _toggle_todo(self, item: QListWidgetItem) -> None:
         idx = self.todo_list.row(item)
         if 0 <= idx < len(self._pending_index):
             real = self._pending_index[idx]
-            self._todo_items[real]["done"] = True
-            self._save_todo()
-            self._render_todo()
+            # 支持取消完成，与事项清单语义一致
+            self.store.set_done(real, not self._todo_items[real]["done"])
 
     def _render_todo(self) -> None:
-        self.todo_list.clear()
-        self._pending_index: List[int] = []
-        for i, it in enumerate(self._todo_items):
-            if not it["done"]:
-                self._pending_index.append(i)
-                self.todo_list.addItem(QListWidgetItem(f"○ {it['text']}"))
-        if not self._pending_index:
-            self.todo_list.addItem(QListWidgetItem("～ 暂无待办，点上方输入框添加"))
+        self._rendering_todo = True
+        try:
+            self.todo_list.clear()
+            self._pending_index: List[int] = []
+            for i, it in enumerate(self._todo_items):
+                if not it["done"]:
+                    self._pending_index.append(i)
+                    row = QListWidgetItem(f"○ {it['text']}")
+                    row.setData(Qt.ItemDataRole.UserRole, i)
+                    self.todo_list.addItem(row)
+            if not self._pending_index:
+                self.todo_list.addItem(QListWidgetItem("～ 暂无待办，点上方输入框添加"))
+        finally:
+            self._rendering_todo = False
+
+    def closeEvent(self, event) -> None:
+        self.store.unsubscribe(self._sync_todo)
+        super().closeEvent(event)
 
     # ------------------------------------------------------------- 桌面速览
-    def refresh_files(self) -> None:
-        """扫描桌面文件，按分类规则分组展示（只读，不移动）。"""
+    def refresh_files(self, force: bool = False) -> None:
+        """扫描桌面文件，按分类规则分组展示（只读，不移动）。
+
+        内容指纹未变化时直接返回，避免 30 秒周期触发无谓的重建与图标加载。
+        """
         groups: Dict[str, List[Tuple[str, str]]] = {}
         ignore = self.rules.get_ignore_names()
+        fingerprint: list = []
         if os.path.isdir(self.desktop_dir):
             try:
                 entries = sorted(os.scandir(self.desktop_dir),
@@ -343,6 +340,11 @@ class SidePanel(BaseWidget):
                     continue
                 cat = self.rules.classify(name) or "未分类"
                 groups.setdefault(cat, []).append((name, entry.path))
+                fingerprint.append((name, entry.path))
+        fp = tuple(fingerprint)
+        if not force and fp == self._file_fingerprint:
+            return
+        self._file_fingerprint = fp
         cats = [c for c in self.rules.get_enabled_categories() if groups.get(c)]
         if groups.get("未分类"):
             cats.append("未分类")
@@ -358,7 +360,12 @@ class SidePanel(BaseWidget):
             for name, path in groups[cat]:
                 it = QListWidgetItem(name)
                 it.setToolTip(path)
-                icon = self._icon_provider.icon(QFileInfo(path))
+                # 图标按扩展名缓存，避免重复触发系统 Shell 图标提取
+                ext = os.path.splitext(name)[1].lower()
+                icon = self._icon_cache.get(ext)
+                if icon is None:
+                    icon = self._icon_provider.icon(QFileInfo(path))
+                    self._icon_cache[ext] = icon
                 if not icon.isNull():
                     it.setIcon(icon)
                 it.setData(Qt.ItemDataRole.UserRole, path)

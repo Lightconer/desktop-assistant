@@ -21,12 +21,15 @@ def _set_wallpaper_win(path: str) -> bool:
         return False
     try:
         import ctypes
+        from ctypes import wintypes
         SPI_SETDESKWALLPAPER = 0x0014
         SPIF_UPDATEINIFILE = 0x01
         SPIF_SENDCHANGE = 0x02
-        ok = ctypes.windll.user32.SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER, 0, str(path),
-            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
+        func = ctypes.windll.user32.SystemParametersInfoW
+        func.argtypes = [wintypes.UINT, wintypes.UINT, wintypes.LPCWSTR, wintypes.UINT]
+        func.restype = wintypes.BOOL
+        ok = func(SPI_SETDESKWALLPAPER, 0, str(path),
+                  SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
         return bool(ok)
     except Exception:
         return False
@@ -66,23 +69,28 @@ class WallpaperManager:
     def apply(self, path: str) -> bool:
         if not path or not os.path.isfile(path):
             return False
-        if _set_wallpaper_win(path):
+        with self._lock:
             self._current = path
-            return True
-        self._current = path
-        return False
+        return _set_wallpaper_win(path)
 
     def next(self) -> Optional[str]:
         imgs = self.list_images()
         if not imgs:
             return None
+        with self._lock:
+            current = self._current
         idx = 0
-        if self._current in imgs:
-            idx = imgs.index(self._current) + 1
+        if current in imgs:
+            idx = imgs.index(current) + 1
             if idx >= len(imgs):
                 idx = 0
         self.apply(imgs[idx])
-        return self._current
+        return self.current
+
+    @property
+    def current(self) -> Optional[str]:
+        with self._lock:
+            return self._current
 
     def start_rotation(self, interval_sec: float,
                        on_change: Optional[Callable[[str], None]] = None) -> None:
@@ -94,6 +102,10 @@ class WallpaperManager:
                                         name="wallpaper-rotation",
                                         daemon=True)
         self._thread.start()
+
+    def set_interval(self, interval_sec: float) -> None:
+        """运行中动态更新轮播间隔，无需重启线程。"""
+        self._interval = max(5.0, float(interval_sec))
 
     def stop_rotation(self) -> None:
         self._stop.set()

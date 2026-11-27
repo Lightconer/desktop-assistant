@@ -120,18 +120,28 @@ class DesktopOrganizer:
 
     def undo(self) -> Tuple[int, int]:
         ok = fail = 0
+        remaining: List[ActionRecord] = []
         for rec in reversed(self.records):
+            moved = False
             try:
                 if not os.path.exists(rec.src) and os.path.exists(rec.dest):
                     os.makedirs(os.path.dirname(rec.src), exist_ok=True)
                     shutil.move(rec.dest, rec.src)
+                    moved = True
                     ok += 1
+                elif os.path.exists(rec.src):
+                    # 原位置已有同名文件：不覆盖，保留记录供用户手动处理后再试
+                    self._log(f"撤销跳过 {rec.dest}：原位置 {rec.src} 已存在文件。")
             except OSError as e:
                 self._log(f"撤销 {rec.dest} 失败：{e}")
+            if not moved:
+                remaining.append(rec)
                 fail += 1
         n = len(self.records)
-        self.records.clear()
-        self._log(f"已撤销 {n} 个文件的移动（成功 {ok}，失败 {fail}）。")
+        # 只移除成功撤销的记录，失败记录保留以便重试（避免不可逆的数据丢失）
+        self.records = list(reversed(remaining))
+        self._log(f"已撤销 {n} 个文件的移动（成功 {ok}，失败 {fail}"
+                  + ("，失败项已保留可重试" if fail else "") + "）。")
         return ok, fail
 
     def has_undo(self) -> bool:

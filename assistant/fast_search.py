@@ -13,12 +13,15 @@ import json
 import os
 import queue
 import sqlite3
+import stat as _stat
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from typing import Callable, Dict, List, Optional
 
 _SKIP_DIRS = {
@@ -72,23 +75,22 @@ class FastIndex:
     # ------------------------------------------------------------------
     def _check_fts(self) -> None:
         try:
-            conn = sqlite3.connect(self.db_path)
-            conn.execute(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS _fts_probe USING fts5(name, tokenize='trigram')"
-            )
-            conn.execute("DROP TABLE IF EXISTS _fts_probe")
-            conn.commit()
-            conn.close()
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS _fts_probe USING fts5(name, tokenize='trigram')"
+                )
+                conn.execute("DROP TABLE IF EXISTS _fts_probe")
+                conn.commit()
             self._fts = True
-        except sqlite3.OperationalError:
+        except sqlite3.Error:
             self._fts = False
 
     def stats(self) -> Dict:
+        count = 0
         try:
-            conn = sqlite3.connect(self.db_path)
-            count = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-            conn.close()
-        except sqlite3.OperationalError:
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                count = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        except sqlite3.Error:
             count = 0
         built_at = ""
         try:
@@ -109,7 +111,8 @@ class FastIndex:
         """重建索引（阻塞，请在后台线程调用）。返回索引文件数。"""
         roots = roots or self.roots
         workers = workers or max(2, min(8, (os.cpu_count() or 4)))
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        # 该连接仅在重建线程内使用，保持默认的同线程检查以尽早暴露误用
+        conn = sqlite3.connect(self.db_path)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("DROP TABLE IF EXISTS files_new")
@@ -123,25 +126,45 @@ class FastIndex:
             q: queue.Queue = queue.Queue(maxsize=4000)
             stop = threading.Event()
 
-            def produce(root: str) -> None:
-                for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                    if stop.is_set():
+            def enqueue(item: tuple) -> None:
+                # 带超时入队：取消时消费者已退出，不能永久阻塞在 put 上
+                while not stop.is_set():
+                    try:
+                        q.put(item, timeout=0.2)
                         return
-                    # 跳过符号链接/目录联接（Windows 常见 "Application Data" 等联接环）
-                    dirnames[:] = [d for d in dirnames
-                                   if d.lower() not in _SKIP_DIRS
-                                   and not d.startswith(".")
-                                   and not _is_link(os.path.join(dirpath, d))]
-                    for fn in filenames:
-                        if stop.is_set():
-                            return
-                        # 带超时入队：取消时消费者已退出，不能永久阻塞在 put 上
-                        while not stop.is_set():
-                            try:
-                                q.put(os.path.join(dirpath, fn), timeout=0.2)
-                                break
-                            except queue.Full:
-                                continue
+                    except queue.Full:
+                        continue
+
+            def produce(root: str) -> None:
+                # 用 scandir 显式栈遍历：DirEntry.stat() 复用枚举时已获取的元数据，
+                # 省去逐文件二次 os.stat 系统调用；目录联接可在遍历内部即时中断。
+                stack = [root]
+                while stack and not stop.is_set():
+                    current = stack.pop()
+                    try:
+                        with os.scandir(current) as it:
+                            for entry in it:
+                                if stop.is_set():
+                                    return
+                                try:
+                                    if entry.is_dir(follow_symlinks=False):
+                                        name = entry.name
+                                        full = entry.path
+                                        if (name.lower() in _SKIP_DIRS
+                                                or name.startswith(".")
+                                                or _is_link(full)):
+                                            continue
+                                        stack.append(full)
+                                    else:
+                                        st = entry.stat(follow_symlinks=False)
+                                        name = entry.name
+                                        enqueue((entry.path, name,
+                                                 os.path.splitext(name)[1].lower(),
+                                                 st.st_size, st.st_mtime))
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
 
             count = 0
             batch: List[tuple] = []
@@ -158,21 +181,14 @@ class FastIndex:
                 pending = set(futures)
                 while pending or not q.empty():
                     try:
-                        path = q.get(timeout=0.3)
+                        item = q.get(timeout=0.3)
                     except queue.Empty:
                         pending = {f for f in pending if not f.done()}
                         continue
                     if cancel and cancel():
                         stop.set()
                         break
-                    try:
-                        st = os.stat(path, follow_symlinks=False)
-                        size, mtime = st.st_size, st.st_mtime
-                    except OSError:
-                        continue
-                    name = os.path.basename(path)
-                    ext = os.path.splitext(name)[1].lower()
-                    batch.append((path, name, ext, size, mtime))
+                    batch.append(item)
                     count += 1
                     if len(batch) >= 2000:
                         flush()
@@ -180,6 +196,7 @@ class FastIndex:
                             last_report = count
                             progress(count)
             flush()
+            conn.commit()   # 结束批次插入的隐式事务，避免与后续显式 BEGIN 嵌套
             if progress:
                 progress(count)
 
@@ -191,22 +208,39 @@ class FastIndex:
                 conn.commit()
                 return count
 
-            if self._fts:
-                conn.execute("INSERT INTO files_fts_new(rowid, name, path) "
-                             "SELECT rowid, name, path FROM files_new")
-            conn.commit()
-
-            # 原子换表
-            conn.execute("DROP TABLE IF EXISTS files")
-            conn.execute("ALTER TABLE files_new RENAME TO files")
-            if self._fts:
-                conn.execute("DROP TABLE IF EXISTS files_fts")
-                conn.execute("ALTER TABLE files_fts_new RENAME TO files_fts")
-            conn.commit()
+            # 关键：填充 FTS 与换新表必须处于同一显式事务。
+            # Python sqlite3 默认隔离级别下 DDL 是自动提交的，分开执行会让
+            # files 与 files_fts 在窗口期指向不同 rowid，导致搜索返回错误结果。
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if self._fts:
+                    conn.execute("INSERT INTO files_fts_new(rowid, name, path) "
+                                 "SELECT rowid, name, path FROM files_new")
+                conn.execute("DROP TABLE IF EXISTS files")
+                conn.execute("ALTER TABLE files_new RENAME TO files")
+                if self._fts:
+                    conn.execute("DROP TABLE IF EXISTS files_fts")
+                    conn.execute("ALTER TABLE files_fts_new RENAME TO files_fts")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
 
             built_at = time.strftime("%Y-%m-%d %H:%M")
-            with open(self.db_path + ".meta", "w", encoding="utf-8") as f:
-                json.dump({"built_at": built_at}, f)
+            # 元数据原子写：避免写入过程中崩溃留下截断的 JSON
+            meta_path = self.db_path + ".meta"
+            tmp_fd, tmp = tempfile.mkstemp(dir=os.path.dirname(meta_path) or ".",
+                                           suffix=".tmp")
+            try:
+                with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                    json.dump({"built_at": built_at}, f)
+                os.replace(tmp, meta_path)
+            except Exception:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
             return count
         finally:
             conn.close()
@@ -221,7 +255,8 @@ class FastIndex:
             return []
         try:
             conn = sqlite3.connect(self.db_path, timeout=5)
-        except sqlite3.OperationalError:
+            conn.execute("PRAGMA busy_timeout=5000")
+        except sqlite3.Error:
             return []
         try:
             rows = []
@@ -244,7 +279,7 @@ class FastIndex:
                     f"SELECT path, size, name FROM files WHERE {col} LIKE ? ESCAPE '\\' "
                     "ORDER BY path LIMIT ?", (like, limit)).fetchall()
             return [{"path": r[0], "size": r[1], "name": r[2]} for r in rows]
-        except sqlite3.OperationalError:
+        except sqlite3.Error:
             return []
         finally:
             conn.close()

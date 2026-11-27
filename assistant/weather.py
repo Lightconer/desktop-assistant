@@ -16,7 +16,8 @@ from typing import Dict, Optional
 def get_weather(city: str = "石家庄", timeout: float = 6.0) -> Optional[Dict[str, str]]:
     """抓取指定城市实时天气；任何失败返回 None。"""
     try:
-        url = "https://wttr.in/" + urllib.parse.quote(city) + "?format=j1&lang=zh"
+        # safe="" 确保城市名中的 / ? 等字符被完全转义，不改变 URL 路径结构
+        url = "https://wttr.in/" + urllib.parse.quote(city, safe="") + "?format=j1&lang=zh"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))

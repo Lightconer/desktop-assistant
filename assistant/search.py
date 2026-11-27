@@ -27,34 +27,35 @@ def search_files(
     results: List[str] = []
     scanned = 0
 
-    def walk(root: str) -> None:
-        nonlocal scanned
+    # 显式栈迭代：避免 list(scandir()) 全量物化与深层目录的递归上限
+    stack = [r for r in roots if os.path.isdir(r)]
+    while stack:
         if len(results) >= limit:
-            return
+            break
+        if check_cancel and check_cancel():
+            break
+        current = stack.pop()
         try:
-            entries = list(os.scandir(root))
+            entries = os.scandir(current)
         except OSError:
-            return
-        for entry in entries:
-            if check_cancel and check_cancel():
-                return
-            if len(results) >= limit:
-                return
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    name = entry.name.lower()
-                    if name in SKIP_DIR_NAMES or entry.name.startswith("."):
-                        continue
-                    walk(entry.path)
-                elif keyword_lower in entry.name.lower():
-                    results.append(entry.path)
-                    scanned += 1
-                    if on_progress and scanned % 20 == 0:
-                        on_progress(f"已找到 {len(results)} 个…")
-            except OSError:
-                continue
-
-    for r in roots:
-        if os.path.isdir(r):
-            walk(r)
+            continue
+        with entries as it:
+            for entry in it:
+                if check_cancel and check_cancel():
+                    return results
+                if len(results) >= limit:
+                    return results
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        name = entry.name.lower()
+                        if name in SKIP_DIR_NAMES or entry.name.startswith("."):
+                            continue
+                        stack.append(entry.path)
+                    elif keyword_lower in entry.name.lower():
+                        results.append(entry.path)
+                        scanned += 1
+                        if on_progress and scanned % 20 == 0:
+                            on_progress(f"已找到 {len(results)} 个…")
+                except OSError:
+                    continue
     return results

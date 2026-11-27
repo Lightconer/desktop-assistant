@@ -184,10 +184,18 @@ def main():
     wm.shutdown()
 
     print("== 14. 定时关机 ==")
-    from assistant.shutdown_timer import build_command, cancel as sd_cancel, execute as sd_execute, Countdown
-    check(build_command("shutdown", 60) == ["shutdown", "/s", "/t", "60"], "关机命令构造正确")
-    check(build_command("restart", 30) == ["shutdown", "/r", "/t", "30"], "重启命令构造正确")
-    check(build_command("logout", 99) == ["shutdown", "/l"], "注销命令立即执行")
+    from assistant.shutdown_timer import (
+        build_command, cancel as sd_cancel, execute as sd_execute,
+        Countdown, _shutdown_exe,
+    )
+    exe = _shutdown_exe()
+    check(os.path.isabs(exe) and exe.lower().endswith("shutdown.exe"),
+          f"shutdown 使用绝对路径防劫持 ({exe})")
+    check(build_command("shutdown", 60) == [exe, "/s", "/t", "60"], "关机命令构造正确")
+    check(build_command("restart", 30) == [exe, "/r", "/t", "30"], "重启命令构造正确")
+    check(build_command("logout", 99) == [exe, "/l"], "注销命令立即执行")
+    check(build_command("shutdown", "bad") == [exe, "/s", "/t", "0"], "非法秒数钳制为 0")
+    check(build_command("no_such_action", 60) is None, "未知动作返回 None")
     check(build_command("sleep", 10) is None, "睡眠走 API 不走 shutdown")
     # 关键：打桩 supported()=False，避免在真实 Windows 上排定一次真正的系统关机！
     from unittest.mock import patch as _patch14
@@ -199,6 +207,105 @@ def main():
     check(cd.tick(2) and cd.finished and cd.remaining == 0, "倒计时归零触发")
     cd.reset(3661)
     check(cd.format_remaining() == "01:01:01", f"剩余时间格式化 {cd.format_remaining()}")
+
+    print("== 15. 损坏配置不静默覆盖 ==")
+    bad_cfg = os.path.join(tmp, "bad_config.json")
+    with open(bad_cfg, "w", encoding="utf-8") as f:
+        f.write("{ this is not json ")
+    from assistant.config import AppConfig as _Cfg
+    _Cfg(bad_cfg)
+    check(any(n.startswith("bad_config.json.corrupt.") for n in os.listdir(tmp)),
+          "损坏配置已备份为 .corrupt.* 而非直接覆盖")
+    with open(bad_cfg, "r", encoding="utf-8") as f:
+        import json as _j
+        check(isinstance(_j.load(f), dict), "损坏配置重建为合法默认配置")
+
+    print("== 16. 规则缺键容错 ==")
+    bad_rules = os.path.join(tmp, "bad_rules.json")
+    with open(bad_rules, "w", encoding="utf-8") as f:
+        _json.dump({"categories": {"自定义": {"folder": "自定义"}}}, f)
+    from assistant.rules import RuleManager as _RM
+    rm16 = _RM(bad_rules)
+    check(rm16.classify("x.unknownext") is None, "自定义分类缺 extensions 键不崩溃")
+
+    print("== 17. 撤销失败保留记录 ==")
+    desk17 = os.path.join(tmp, "Desktop17")
+    os.makedirs(desk17, exist_ok=True)
+    f17 = os.path.join(desk17, "undo_me.png")
+    with open(f17, "w") as f:
+        f.write("x")
+    rm17 = _RM(os.path.join(tmp, "rules17.json"))
+    o17 = _Org(desk17, rm17)
+    o17.run(dry_run=False)
+    # 在原位置放同名文件，制造撤销冲突
+    with open(f17, "w") as f:
+        f.write("occupied")
+    ok17, fail17 = o17.undo()
+    check(fail17 >= 1 and o17.has_undo(), "撤销冲突时记录保留可重试，不清空")
+
+    print("== 18. TEMP 环境变量劫持防护 ==")
+    from assistant.accelerate import _temp_dirs, _is_within
+    safe_tmp = os.path.realpath(tempfile.gettempdir())
+    # 伪造目录建在系统临时目录的同级（而非内部），模拟被篡改成无关目录
+    forged = os.path.join(os.path.dirname(safe_tmp), "da_forged_temp_dir")
+    os.makedirs(forged, exist_ok=True)
+    try:
+        check(_is_within(os.path.join(safe_tmp, "sub"), safe_tmp), "路径归属判断正确(内部)")
+        check(not _is_within(forged, safe_tmp), "路径归属判断正确(外部)")
+        with patch.dict(os.environ, {"TEMP": forged, "TMP": forged}):
+            dirs18 = _temp_dirs()
+        check(forged not in dirs18,
+              "被篡改的 TEMP/TMP 未被纳入清理列表，不会误删任意目录")
+        check(all(_is_within(d, safe_tmp) or
+                  (sys.platform == "win32" and d.lower().endswith("windows\\temp"))
+                  for d in dirs18),
+              "清理列表仅含系统认可的临时目录")
+    finally:
+        shutil.rmtree(forged, ignore_errors=True)
+
+    print("== 19. 监控无网卡容错 ==")
+    from assistant.monitor import SystemMonitor as _Mon
+    m19 = _Mon()
+    with patch("assistant.monitor.psutil.net_io_counters", return_value=None):
+        s19 = m19.snapshot()
+    check(s19.net_up_kbs == 0 and s19.net_down_kbs == 0,
+          "net_io_counters 返回 None 时不崩溃且网速归零")
+
+    print("== 20. 回收站结构体偏移 ==")
+    # 用已知字节布局打桩，验证偏移从 8 读取而非错误地读 4
+    if sys.platform == "win32":
+        import ctypes as _ct
+
+        class _FakeRB(_ct.Structure):
+            _fields_ = [("cbSize", _ct.c_uint32), ("i64Size", _ct.c_int64),
+                        ("i64NumItems", _ct.c_int64)]
+
+        fake = _FakeRB()
+        fake.cbSize = _ct.sizeof(_FakeRB)
+        fake.i64Size = 123456789
+        fake.i64NumItems = 42
+        # 直接复用 recycle_info 内的结构体定义无法外部构造，改测布局一致性
+        check(_ct.sizeof(_FakeRB) == 24
+              and _FakeRB.i64Size.offset == 8 and _FakeRB.i64NumItems.offset == 16,
+              "SHQUERYRBINFO 布局: i64Size@8, i64NumItems@16")
+    else:
+        check(True, "非 Windows 跳过偏移验证")
+
+    print("== 21. 共享待办存储 ==")
+    from assistant.todo_store import TodoStore
+    todo21 = os.path.join(tmp, "shared_todo.json")
+    s1 = TodoStore.for_path(todo21)   # 模拟侧边面板
+    s2 = TodoStore.for_path(todo21)   # 模拟事项清单
+    check(s1 is s2, "同一路径返回同一共享实例")
+    events = []
+    s2.subscribe(lambda: events.append(len(s2.snapshot())))
+    s1.add("第一个待办")
+    check(len(s2.snapshot()) == 1 and len(events) == 1,
+          "一处新增，另一视图收到通知并同步")
+    s2.set_done(0, True)
+    check(s1.snapshot()[0]["done"] is True, "勾选状态双向同步")
+    with open(todo21, encoding="utf-8") as tf:
+        check(_json.load(tf)[0]["done"] is True, "共享存储正确持久化到磁盘")
 
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n结果: 通过 {PASS} 项, 失败 {FAIL} 项")

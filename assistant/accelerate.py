@@ -8,8 +8,9 @@
 from __future__ import annotations
 
 import os
-import shutil
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
@@ -69,7 +70,11 @@ def _empty_working_set_windows() -> bool:
         # 兜底：至少清理当前进程
         try:
             import ctypes
+            from ctypes import wintypes
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.SetProcessWorkingSetSize.argtypes = [
+                wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
             handle = kernel32.GetCurrentProcess()
             return bool(kernel32.SetProcessWorkingSetSize(
                 handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1)))
@@ -92,34 +97,76 @@ def _enum_process_ids(psapi) -> List[int]:
         size *= 2
 
 
+def _is_within(path: str, parent: str) -> bool:
+    """path 是否位于 parent 之内（含自身）。用于阻止 TEMP 环境变量劫持。"""
+    try:
+        path = os.path.normcase(os.path.realpath(path))
+        parent = os.path.normcase(os.path.realpath(parent))
+        return path == parent or path.startswith(parent.rstrip(os.sep) + os.sep)
+    except OSError:
+        return False
+
+
 def _temp_dirs() -> List[str]:
+    """只返回系统认可的临时目录，防止 TEMP/TMP 被篡改成任意目录造成误删。
+
+    允许集合 = 进程真实临时目录(tempfile) + Windows 系统临时目录(SystemRoot\\Temp)。
+    环境变量指向的路径必须位于其中之一才会被采纳。
+    """
+    system_tmp = os.path.realpath(tempfile.gettempdir())
+    allowed = [system_tmp]
     dirs: List[str] = []
     if sys.platform == "win32":
+        root = os.environ.get("SystemRoot", "C:\\Windows")
+        sys_tmp = os.path.join(root, "Temp")
+        if _is_within(sys_tmp, root) and os.path.isdir(sys_tmp):
+            allowed.append(sys_tmp)
         for env in ("TEMP", "TMP"):
             p = os.environ.get(env)
-            if p and os.path.isdir(p) and p not in dirs:
+            # 环境变量路径必须落在允许集合内，否则拒绝（防劫持）
+            if (p and os.path.isdir(p)
+                    and any(_is_within(p, a) for a in allowed)
+                    and p not in dirs):
                 dirs.append(p)
+        for a in allowed:
+            if a not in dirs:
+                dirs.append(a)
     else:
-        dirs.append("/tmp")
-    sys_tmp = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "Temp")
-    if sys.platform == "win32" and os.path.isdir(sys_tmp) and sys_tmp not in dirs:
-        dirs.append(sys_tmp)
-    return dirs
+        dirs.append(system_tmp)
+    return dirs or allowed
 
 
-def clean_temp_files(on_progress: Optional[Callable[[str], None]] = None) -> Tuple[int, float, int]:
-    """清理临时文件。返回 (删除文件数, 释放MB, 跳过数)。"""
+def clean_temp_files(on_progress: Optional[Callable[[str], None]] = None,
+                     min_age_days: float = 0.0) -> Tuple[int, float, int]:
+    """清理临时文件。返回 (删除文件数, 释放MB, 跳过数)。
+
+    min_age_days 默认 0 保持旧行为；>0 时只清理超过该天数的文件。
+    跳过 PyInstaller onefile 的 _MEI* 解压目录与其他程序的安装目录。
+    """
     count = 0
     freed = 0.0
     skipped = 0
+    cutoff = time.time() - min_age_days * 86400 if min_age_days > 0 else None
     for d in _temp_dirs():
         if on_progress:
             on_progress(f"清理 {d} …")
         try:
-            for root, _, files in os.walk(d):
+            for root, dirs, files in os.walk(d):
+                # 原地过滤：不进入 onefile 解压目录/安装器临时目录
+                dirs[:] = [dn for dn in dirs
+                           if not dn.startswith("_MEI") and not dn.startswith("nsis")
+                           and not dn.lower().startswith("is-")]
                 for name in files:
                     try:
                         p = os.path.join(root, name)
+                        if cutoff is not None:
+                            try:
+                                if os.path.getmtime(p) > cutoff:
+                                    skipped += 1
+                                    continue
+                            except OSError:
+                                skipped += 1
+                                continue
                         size = os.path.getsize(p)
                         os.remove(p)
                         count += 1
@@ -141,8 +188,11 @@ def one_click_clean(config=None, on_progress: Optional[Callable[[str], None]] = 
 
     if opts.get("clear_recycle", False):
         try:
+            before = recycle_info()["item_count"]
+            # 默认 SHERB_SILENT：不在后台线程弹出系统原生确认框
             empty_recycle_bin()
-            result.recycled = True
+            # 清空后复核，避免 API 返回 S_OK 但实际未清空时误报
+            result.recycled = recycle_info()["item_count"] < max(before, 1)
         except Exception as e:
             result.errors.append(f"清空回收站失败：{e}")
 

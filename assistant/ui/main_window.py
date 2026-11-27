@@ -8,7 +8,8 @@ import sys
 import time
 from typing import Optional
 
-from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QFileSystemWatcher
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -32,7 +33,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtCore import QSize, Qt, QUrl
 
 from ..config import AppConfig
 from ..organizer import DesktopOrganizer
@@ -112,6 +112,45 @@ class _IndexThread(QThread):
             self.error.emit(str(e))
 
 
+class _IndexSearchThread(QThread):
+    """内置 FTS5 索引检索后台线程：短词 LIKE 降级是全表扫描，不能阻塞 GUI 线程。"""
+    done = Signal(list, str)
+    error = Signal(str)
+
+    def __init__(self, fast_index: FastIndex, keyword: str, limit: int = 200):
+        super().__init__()
+        self.fast_index = fast_index
+        self.keyword = keyword
+        self.limit = limit
+
+    def run(self):
+        try:
+            res = self.fast_index.search(self.keyword, self.limit)
+            self.done.emit(res, "内置索引检索")
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+class _OrganizeThread(QThread):
+    """桌面整理后台线程：大量文件移动不应冻结 GUI。"""
+    done = Signal(int, int)
+    progress = Signal(str)
+
+    def __init__(self, organizer, dry_run: bool, auto: bool = False):
+        super().__init__()
+        self.organizer = organizer
+        self.dry_run = dry_run
+        self.auto = auto
+
+    def run(self):
+        try:
+            ok, fail = self.organizer.run(dry_run=self.dry_run)
+            self.done.emit(ok, fail)
+        except Exception as e:
+            self.progress.emit(f"整理失败：{e}")
+            self.done.emit(0, 0)
+
+
 class _EverythingCheck(QThread):
     result = Signal(bool)
 
@@ -167,6 +206,7 @@ class _EverythingSearchThread(QThread):
 class MainWindow(QMainWindow):
     widgetPrefsChanged = Signal()
     wallChanged = Signal(str)   # 壁纸轮播线程 → 主线程安全通知
+    logMessage = Signal(str)    # 后台线程日志 → 主线程安全追加
 
     def __init__(self, config: AppConfig):
         super().__init__()
@@ -174,11 +214,16 @@ class MainWindow(QMainWindow):
         self.rules = RuleManager()
         self.desktop_dir = self._resolve_desktop()
         self.organizer = DesktopOrganizer(self.desktop_dir, self.rules)
-        self.organizer.set_log_callback(self._append_log)
+        # 整理在后台线程执行，日志必须经信号回到主线程，不能直接操作 QPlainTextEdit
+        self.logMessage.connect(self._append_log)
+        self.organizer.set_log_callback(self.logMessage.emit)
         self._search_thread = None
+        self._index_search_thread = None
         self._accel_thread = None
         self._apps_thread = None
         self._everything_search_thread = None
+        self._everything_check = None
+        self._organize_thread = None
 
         self.setWindowTitle("桌面助手")
         self.resize(980, 680)
@@ -204,15 +249,23 @@ class MainWindow(QMainWindow):
                 self.search_input.setFocus()
 
     def closeEvent(self, event) -> None:
-        for th in (getattr(self, "_idx_thread", None), getattr(self, "_search_thread", None),
-                   self._accel_thread, self._apps_thread, self._everything_search_thread):
-            if th and th.isRunning():
-                if hasattr(th, "cancel"):
-                    try:
-                        th.cancel()
-                    except Exception:
-                        pass
-                th.wait(3000)
+        threads = (getattr(self, "_idx_thread", None), getattr(self, "_search_thread", None),
+                   getattr(self, "_index_search_thread", None), self._accel_thread,
+                   self._apps_thread, self._everything_search_thread,
+                   getattr(self, "_everything_check", None),
+                   getattr(self, "_organize_thread", None))
+        # 先并行发出停止请求，再统一等待，避免逐个 wait 串行阻塞
+        running = [th for th in threads if th and th.isRunning()]
+        for th in running:
+            if hasattr(th, "cancel"):
+                try:
+                    th.cancel()
+                except Exception:
+                    pass
+            else:
+                th.quit()
+        for th in running:
+            th.wait(1500)
         mgr = getattr(self, "wall_mgr", None)
         if mgr:
             mgr.shutdown()
@@ -478,6 +531,7 @@ class MainWindow(QMainWindow):
         self.wall_interval_sp = QSpinBox()
         self.wall_interval_sp.setRange(10, 3600)
         self.wall_interval_sp.setValue(600)
+        self.wall_interval_sp.valueChanged.connect(self._on_wall_interval_changed)
         ops.addWidget(self.wall_interval_sp)
         ops.addStretch(1)
         root.addLayout(ops)
@@ -516,10 +570,18 @@ class MainWindow(QMainWindow):
     def _apply_wallpaper_item(self, item: QListWidgetItem) -> None:
         p = item.data(Qt.ItemDataRole.UserRole)
         ok = self.wall_mgr.apply(p)
-        self.wall_stat.setText(
-            f"已应用：{os.path.basename(p)}（Windows 实际设置生效）"
-            if ok else f"已选择：{os.path.basename(p)}（非 Windows 仅预览，不修改桌面）")
-        toast_like(self, "已应用壁纸" if ok else "非 Windows 平台不实际设置壁纸")
+        if ok:
+            self.wall_stat.setText(f"已应用：{os.path.basename(p)}（Windows 实际设置生效）")
+            toast_like(self, "已应用壁纸")
+        elif sys.platform != "win32":
+            self.wall_stat.setText(f"已选择：{os.path.basename(p)}（非 Windows 仅预览，不修改桌面）")
+            toast_like(self, "非 Windows 平台不实际设置壁纸")
+        else:
+            # Windows 下失败：可能是 WebP 等系统 API 不支持的格式
+            hint = "（WebP 等格式系统 API 可能不支持，请改用 JPG/PNG/BMP）" \
+                if p.lower().endswith(".webp") else "（系统 API 拒绝设置，请检查文件是否被占用）"
+            self.wall_stat.setText(f"设置失败：{os.path.basename(p)} {hint}")
+            toast_like(self, "壁纸设置失败")
 
     def _apply_wallpaper_selected(self) -> None:
         it = self.wall_list.currentItem()
@@ -527,6 +589,15 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "壁纸", "请先在列表中双击选择一张壁纸。")
             return
         self._apply_wallpaper_item(it)
+
+    def _on_wall_interval_changed(self, value: int) -> None:
+        """轮播运行中调整间隔立即生效（下一轮起），无需关闭再开启。"""
+        if not hasattr(self, "wall_mgr"):
+            return
+        self.wall_mgr.set_interval(value)
+        if self.wall_mgr.rotating:
+            self.cfg.set_nested("wallpaper", "interval", int(value))
+            self.wall_stat.setText(f"定时轮播已开启，每 {value} 秒切换一张（下次切换生效）。")
 
     def _toggle_wall_rotate(self, on: bool) -> None:
         self.cfg.set_nested("wallpaper", "rotate", on)
@@ -774,15 +845,36 @@ class MainWindow(QMainWindow):
             f"共 {len(items)} 个文件，其中 {len(pending)} 个将被整理到分类文件夹。")
 
     def _organize(self) -> None:
+        if self._organize_thread and self._organize_thread.isRunning():
+            toast_like(self, "整理正在进行中，请稍候。")
+            return
         if not self.dry_cb.isChecked() and self.organizer.has_undo():
             ret = QMessageBox.question(
                 self, "确认", "已存在一次未撤销的整理记录，继续会叠加记录。是否继续？")
             if ret != QMessageBox.StandardButton.Yes:
                 return
         dry = bool(self.dry_cb.isChecked())
-        ok, fail = self.organizer.run(dry_run=dry)
+        if dry:
+            # 预览只做扫描规划，无需后台线程
+            ok, fail = self.organizer.run(dry_run=True)
+            self.scan_organize()
+            QMessageBox.information(self, "完成", f"预览：成功 {ok}，失败 {fail}。")
+            return
+        self._organize_thread = _OrganizeThread(self.organizer, dry_run=False)
+        self._organize_thread.progress.connect(self._append_log)
+        self._organize_thread.done.connect(self._on_organize_done)
+        self._organize_thread.finished.connect(self._organize_thread.deleteLater)
+        self._organize_thread.start()
+        toast_like(self, "已开始整理，可在日志区查看进度。")
+
+    def _on_organize_done(self, ok: int, fail: int) -> None:
         self.scan_organize()
-        QMessageBox.information(self, "完成", f"{'预览' if dry else '实际整理'}：成功 {ok}，失败 {fail}。")
+        th = self.sender()
+        if getattr(th, "auto", False):
+            # 自动整理静默执行，只写日志不弹窗打扰用户
+            self._append_log(f"自动整理：成功 {ok}，失败 {fail}。")
+        else:
+            QMessageBox.information(self, "完成", f"实际整理：成功 {ok}，失败 {fail}。")
 
     def _undo(self) -> None:
         if not self.organizer.has_undo():
@@ -794,7 +886,41 @@ class MainWindow(QMainWindow):
 
     def _toggle_watch(self, on: bool) -> None:
         self.cfg.set("auto_watch", on)
+        if not hasattr(self, "_dir_watcher"):
+            self._dir_watcher = QFileSystemWatcher(self)
+            self._dir_watcher.directoryChanged.connect(self._on_desktop_changed)
+        if on:
+            if self.desktop_dir not in self._dir_watcher.directories():
+                self._dir_watcher.addPath(self.desktop_dir)
+            # 延迟 2 秒再整理，避开文件写入过程
+            self._watch_timer = QTimer(self)
+            self._watch_timer.setSingleShot(True)
+            self._watch_timer.timeout.connect(self._auto_watch_organize)
+        elif self._dir_watcher.directories():
+            self._dir_watcher.removePaths(self._dir_watcher.directories())
         self._append_log(("已开启" if on else "已关闭") + "桌面监听自动整理。")
+
+    def _on_desktop_changed(self, path: str) -> None:
+        if self.cfg.get("auto_watch", False):
+            t = getattr(self, "_watch_timer", None)
+            if t:
+                t.start(2000)
+
+    def _auto_watch_organize(self) -> None:
+        if not self.cfg.get("auto_watch", False):
+            return
+        if self._organize_thread and self._organize_thread.isRunning():
+            return
+        dry = bool(self.cfg.get("dry_run", True))
+        if dry:
+            ok, fail = self.organizer.run(dry_run=True)
+            self.scan_organize()
+            self._append_log(f"自动整理预览：成功 {ok}，失败 {fail}。")
+            return
+        self._organize_thread = _OrganizeThread(self.organizer, dry_run=False, auto=True)
+        self._organize_thread.progress.connect(self._append_log)
+        self._organize_thread.finished.connect(self._organize_thread.deleteLater)
+        self._organize_thread.start()
 
     def _toggle_dry(self, on: bool) -> None:
         self.cfg.set("dry_run", on)
@@ -803,9 +929,16 @@ class MainWindow(QMainWindow):
         d = QFileDialog.getExistingDirectory(self, "选择要整理的目录", self.desktop_dir)
         if d:
             self.desktop_dir = d
+            self.organizer.desktop_dir = os.path.abspath(d)
             self.cfg.set("desktop_dir", d)
             self.dir_label.setText(d)
             self.scan_organize()
+            # 监听目录同步切换
+            watcher = getattr(self, "_dir_watcher", None)
+            if watcher and watcher.directories():
+                watcher.removePaths(watcher.directories())
+                if self.cfg.get("auto_watch", False):
+                    watcher.addPath(d)
 
     def _edit_rules(self) -> None:
         if RuleDialog(self.rules, self).exec():
@@ -828,9 +961,16 @@ class MainWindow(QMainWindow):
         if self._accel_thread and self._accel_thread.isRunning():
             toast_like(self, "加速正在进行中，请稍候。")
             return
+        clear_rc = self.acc_rc_cb.isChecked()
+        if clear_rc:
+            ret = QMessageBox.question(
+                self, "确认",
+                "你已勾选「顺带清空回收站」，此操作不可恢复。确定继续一键加速吗？")
+            if ret != QMessageBox.StandardButton.Yes:
+                return
         self.cfg.set_nested("accelerate", "clean_temp", self.acc_temp_cb.isChecked())
         self.cfg.set_nested("accelerate", "clean_memory", self.acc_mem_cb.isChecked())
-        self.cfg.set_nested("accelerate", "clear_recycle", self.acc_rc_cb.isChecked())
+        self.cfg.set_nested("accelerate", "clear_recycle", clear_rc)
         self.acc_progress.setText("正在加速…")
         self._accel_run_btn.setEnabled(False)
         self._accel_thread = _AccelThread(self.cfg)
@@ -864,7 +1004,8 @@ class MainWindow(QMainWindow):
         if ret != QMessageBox.StandardButton.Yes:
             return
         try:
-            empty_recycle_bin(1)
+            from ..recycle import SHERB_SILENT
+            empty_recycle_bin(SHERB_SILENT)
             QMessageBox.information(self, "完成", "回收站已清空。")
         except Exception as e:
             QMessageBox.warning(self, "失败", f"清空回收站失败：{e}")
@@ -971,9 +1112,12 @@ class MainWindow(QMainWindow):
 
     def _on_everything_toggle(self, on: bool) -> None:
         if on:
+            if self._everything_check and self._everything_check.isRunning():
+                return
             self._append_log("正在检测本机 Everything HTTP 服务…")
             self._everything_check = _EverythingCheck(self.everything)
             self._everything_check.result.connect(self._on_everything_check)
+            self._everything_check.finished.connect(self._everything_check.deleteLater)
             self._everything_check.start()
         else:
             self._everything_ok = False
@@ -989,36 +1133,52 @@ class MainWindow(QMainWindow):
             self.everything_cb.blockSignals(False)
 
     def _do_search(self) -> None:
+        # 回车/按钮/防抖可能同时触发，先停掉防抖避免重复检索
+        self._search_debounce.stop()
         keyword = self.search_input.text().strip()
         if not keyword:
             self.search_table.setRowCount(0)
             self.search_progress.setText("输入关键字开始搜索。")
             return
+        # 新关键词到达时取消所有在途搜索，避免旧结果回填覆盖新结果
+        self._stop_search()
         if self.everything_cb.isChecked() and self._everything_ok:
-            if self._everything_search_thread and self._everything_search_thread.isRunning():
-                return
             self.search_progress.setText("Everything 实时搜索中…")
             self._everything_search_thread = _EverythingSearchThread(self.everything, keyword)
-            self._everything_search_thread.done.connect(self._on_everything_search_done)
+            self._everything_search_thread.done.connect(
+                lambda results, k=keyword: self._on_everything_search_done(results, k))
             self._everything_search_thread.finished.connect(
                 self._everything_search_thread.deleteLater)
             self._everything_search_thread.start()
             return
         if getattr(self, "_index_count", 0) > 0:
-            res = self.fast_index.search(keyword, 200)
-            self._show_results(res, "内置索引检索")
-            return
-        if self._search_thread and self._search_thread.isRunning():
+            self.search_progress.setText("索引检索中…")
+            self._index_search_thread = _IndexSearchThread(self.fast_index, keyword)
+            self._index_search_thread.done.connect(
+                lambda res, mode, k=keyword: self._on_index_search_done(res, mode, k))
+            self._index_search_thread.error.connect(
+                lambda e: self.search_progress.setText(f"索引检索失败：{e}"))
+            self._index_search_thread.finished.connect(
+                self._index_search_thread.deleteLater)
+            self._index_search_thread.start()
             return
         self.search_table.setRowCount(0)
         self.search_progress.setText("索引未就绪，使用目录直搜（较慢）…")
         self._search_thread = _SearchThread(keyword, _default_roots(), 200)
         self._search_thread.progress.connect(lambda m: self.search_progress.setText(m))
-        self._search_thread.done.connect(self._on_search_done)
+        self._search_thread.done.connect(
+            lambda results, k=keyword: self._on_search_done(results, k))
         self._search_thread.finished.connect(self._search_thread.deleteLater)
         self._search_thread.start()
 
-    def _on_everything_search_done(self, results: list) -> None:
+    def _on_index_search_done(self, results: list, mode: str, keyword: str) -> None:
+        if keyword != self.search_input.text().strip():
+            return  # 丢弃过期结果
+        self._show_results(results, mode)
+
+    def _on_everything_search_done(self, results: list, keyword: str) -> None:
+        if keyword != self.search_input.text().strip() or not self._everything_ok:
+            return
         self._show_results(results, "Everything 实时搜索")
 
     def _show_results(self, results: list, mode: str) -> None:
@@ -1034,11 +1194,21 @@ class MainWindow(QMainWindow):
             f"{mode}：找到 {len(results)} 个结果（最多显示 200），双击定位打开。")
 
     def _stop_search(self) -> None:
-        if self._search_thread and self._search_thread.isRunning():
-            self._search_thread.cancel()
+        stopped = False
+        for th in (self._search_thread, self._index_search_thread,
+                   self._everything_search_thread):
+            if th and th.isRunning():
+                if hasattr(th, "cancel"):
+                    th.cancel()
+                else:
+                    th.quit()
+                stopped = True
+        if stopped:
             self.search_progress.setText("已停止搜索。")
 
-    def _on_search_done(self, results) -> None:
+    def _on_search_done(self, results, keyword: str = "") -> None:
+        if keyword and keyword != self.search_input.text().strip():
+            return
         rows = [{"path": p, "size": None} for p in results]
         self._show_results(rows, "目录直搜")
 

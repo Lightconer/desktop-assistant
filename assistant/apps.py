@@ -40,17 +40,16 @@ def _read_registry(root, subkey):
             break
         i += 1
         try:
-            sk = winreg.OpenKey(root, subkey + "\\" + name)
-            values = {}
-            j = 0
-            while True:
-                try:
-                    vname, vdata, _ = winreg.EnumValue(sk, j)
-                    values[vname] = vdata
-                    j += 1
-                except OSError:
-                    break
-            winreg.CloseKey(sk)
+            with winreg.OpenKey(root, subkey + "\\" + name) as sk:
+                values = {}
+                j = 0
+                while True:
+                    try:
+                        vname, vdata, _ = winreg.EnumValue(sk, j)
+                        values[vname] = vdata
+                        j += 1
+                    except OSError:
+                        break
             out.append((name, values))
         except OSError:
             continue
@@ -82,16 +81,31 @@ def list_installed_apps() -> List[InstalledApp]:
 
 
 def uninstall_app(app: InstalledApp) -> bool:
-    """调用官方卸载命令。返回是否成功启动。"""
+    """调用官方卸载命令。返回是否成功启动。
+
+    用列表参数 + shell=False 启动，避免带引号路径+参数的解析歧义；
+    并拒绝明显的危险命令（cmd /c、rundll32 等），降低注册表被篡改后的执行风险。
+    """
     if not app.uninstall_string:
         return False
     try:
-        if sys.platform == "win32":
-            os.startfile(app.uninstall_string)
-            return True
+        if sys.platform != "win32":
+            return False
+        # 解析带引号的可执行路径与参数
+        argv = __import__("shlex").split(app.uninstall_string, posix=False)
+        argv = [a.strip('"') for a in argv if a.strip()]
+        if not argv:
+            return False
+        exe_name = os.path.basename(argv[0]).lower()
+        if exe_name in {"cmd.exe", "cmd", "rundll32.exe", "rundll32", "powershell.exe"}:
+            return False
+        # 仅当可执行文件确实存在时才启动
+        if not os.path.isfile(argv[0]):
+            return False
+        subprocess.Popen(argv, shell=False, cwd=os.path.dirname(argv[0]) or None)
+        return True
     except Exception:
-        pass
-    return False
+        return False
 
 
 def open_app_location(app: InstalledApp) -> bool:
@@ -117,35 +131,45 @@ def startup_items() -> List[InstalledApp]:
         return []
     items: List[InstalledApp] = []
     j = 0
-    while True:
-        try:
-            name, value, _ = winreg.EnumValue(k, j)
-            items.append(InstalledApp(name=name, uninstall_string=str(value)))
-            j += 1
-        except OSError:
-            break
-    winreg.CloseKey(k)
+    try:
+        while True:
+            try:
+                name, value, _ = winreg.EnumValue(k, j)
+                items.append(InstalledApp(name=name, uninstall_string=str(value)))
+                j += 1
+            except OSError:
+                break
+    finally:
+        winreg.CloseKey(k)
     return items
 
 
 def set_auto_start(enabled: bool, app_path: Optional[str] = None) -> None:
-    """设置开机自启（当前用户 Run 项）。app_path 缺省取当前进程。"""
+    """设置开机自启（当前用户 Run 项）。app_path 缺省取当前进程真实路径。"""
     if sys.platform != "win32":
         return
     import winreg
-    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                         r"Software\Microsoft\Windows\CurrentVersion\Run",
-                         0, winreg.KEY_SET_VALUE)
     name = "DesktopAssistant"
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Run",
+                             0, winreg.KEY_SET_VALUE)
+    except OSError:
+        return
     try:
         if enabled:
             if app_path is None:
-                app_path = os.path.abspath(sys.argv[0])
-            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, f'"{app_path}"')
+                # 冻结环境下 sys.executable 才是 exe 真实路径
+                app_path = os.path.realpath(sys.executable)
+            # 转义路径中的引号，避免破坏注册表命令行格式
+            safe = app_path.replace('"', '""')
+            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, f'"{safe}"')
         else:
             try:
                 winreg.DeleteValue(key, name)
             except FileNotFoundError:
                 pass
+    except OSError:
+        pass
     finally:
         winreg.CloseKey(key)

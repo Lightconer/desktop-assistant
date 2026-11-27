@@ -13,7 +13,8 @@ if errorlevel 1 ( echo 依赖安装失败，请检查 Python 环境 & pause & ex
 
 echo [2/3] 生成应用图标...
 python build_icon.py
-if errorlevel 1 ( echo 图标生成失败，继续使用默认图标 )
+if errorlevel 1 ( echo 图标生成失败，打包中止 & pause & exit /b 1 )
+if not exist assets\app.ico ( echo 未找到 assets\app.ico，打包中止 & pause & exit /b 1 )
 
 echo [3/3] 使用 PyInstaller 打包为单文件 exe...
 python -m PyInstaller --noconfirm --clean --onefile --windowed ^

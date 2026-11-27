@@ -26,10 +26,14 @@ class BaseWidget(QWidget):
         self.setWindowTitle(title)
 
     def _make_menu(self) -> QMenu:
-        menu = QMenu(self)
-        close = QAction("关闭", self)
-        close.triggered.connect(lambda: self.closeRequested.emit(self.key))
-        menu.addAction(close)
+        # 复用同一个菜单：每次右键都 new 一个 QMenu(self) 会作为子对象永久累积
+        menu = getattr(self, "_context_menu", None)
+        if menu is None:
+            menu = QMenu(self)
+            close = QAction("关闭", self)
+            close.triggered.connect(lambda: self.closeRequested.emit(self.key))
+            menu.addAction(close)
+            self._context_menu = menu
         return menu
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:

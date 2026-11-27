@@ -122,6 +122,14 @@ class RuleDialog(QDialog):
         if not rows:
             QMessageBox.warning(self, "提示", "至少保留一个有效分类。")
             return
+        # 分类名可在表格中编辑，保存前必须查重，否则字典推导会静默覆盖配置
+        seen = set()
+        for name, *_ in rows:
+            key = name.lower()
+            if key in seen:
+                QMessageBox.warning(self, "提示", f"分类名「{name}」重复，请改名后再保存。")
+                return
+            seen.add(key)
         cats = {name: {"extensions": exts, "folder": folder, "enabled": enabled}
                 for name, exts, folder, enabled in rows}
         self.rules.set_categories(cats)

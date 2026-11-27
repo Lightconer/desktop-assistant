@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QContextMenuEvent, QPainter
 from PySide6.QtWidgets import QMenu, QWidget
 
-from ..monitor import SystemMonitor
+from ..monitor import shared_monitor
 
 
 class FloatingBall(QWidget):
@@ -26,7 +26,7 @@ class FloatingBall(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.monitor = SystemMonitor()
+        self.monitor = shared_monitor()
         self._cpu = 0.0
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
@@ -87,4 +87,6 @@ class FloatingBall(QWidget):
         if self.menu_builder:
             menu = self.menu_builder()
             if menu:
+                # exec 返回后及时释放临时菜单，避免每次弹出都累积一个 QMenu
                 menu.exec(global_pos)
+                menu.deleteLater()

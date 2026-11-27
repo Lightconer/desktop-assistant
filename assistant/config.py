@@ -7,6 +7,8 @@ import copy
 import json
 import os
 import tempfile
+import threading
+import time
 from typing import Any, Dict, Optional
 
 DEFAULTS: Dict[str, Any] = {
@@ -44,38 +46,59 @@ def config_dir() -> str:
     return d
 
 
+def _quarantine(path: str) -> Optional[str]:
+    """把损坏文件改名为 .corrupt.<时间戳> 备份，返回备份路径；失败返回 None。"""
+    if not os.path.exists(path):
+        return None
+    backup = f"{path}.corrupt.{time.strftime('%Y%m%d%H%M%S')}"
+    try:
+        os.replace(path, backup)
+        return backup
+    except OSError:
+        return None
+
+
 class AppConfig:
     def __init__(self, path: Optional[str] = None):
         if path is None:
             path = os.path.join(config_dir(), "config.json")
         self.path = path
+        self._lock = threading.RLock()
         self.data: Dict[str, Any] = copy.deepcopy(DEFAULTS)
         self.load()
 
     def load(self) -> None:
-        if not os.path.exists(self.path):
-            self.save()
-            return
-        try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            self.save()
-            return
-        if isinstance(loaded, dict):
-            stored_widgets = loaded.get("widgets")
-            self.data = _deep_merge(copy.deepcopy(DEFAULTS), loaded)
-            # 旧版配置迁移：没有 panel 键说明是升级用户 → 默认启用侧边面板、收起零散小组件
-            if isinstance(stored_widgets, dict) and "panel" not in stored_widgets:
-                w = self.data.get("widgets") or {}
-                w["panel"] = True
-                for k in ("ball", "clock", "weather", "monitor", "shelf", "todo"):
-                    w[k] = False
-                self.data["widgets"] = w
-                self.save()
+        with self._lock:
+            if not os.path.exists(self.path):
+                self._save_unlocked()
+                return
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+            except json.JSONDecodeError:
+                # 数据损坏：先备份原文件再重建默认配置，避免静默抹掉用户数据
+                _quarantine(self.path)
+                self._save_unlocked()
+                return
+            except OSError:
+                # 临时性 IO 错误（如文件被占用）：保留内存默认值，不覆盖源文件
+                return
+            if isinstance(loaded, dict):
+                stored_widgets = loaded.get("widgets")
+                self.data = _deep_merge(copy.deepcopy(DEFAULTS), loaded)
+                # 旧版配置迁移：没有 panel 键说明是升级用户 → 默认启用侧边面板、收起零散小组件
+                if isinstance(stored_widgets, dict) and "panel" not in stored_widgets:
+                    w = self.data.get("widgets") or {}
+                    w["panel"] = True
+                    for k in ("ball", "clock", "weather", "monitor", "shelf", "todo"):
+                        w[k] = False
+                    self.data["widgets"] = w
+                    self._save_unlocked()
 
-    def save(self) -> None:
-        tmp_fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.path), suffix=".tmp")
+    def _save_unlocked(self) -> None:
+        parent = os.path.dirname(self.path) or "."
+        os.makedirs(parent, exist_ok=True)
+        tmp_fd, tmp = tempfile.mkstemp(dir=parent, suffix=".tmp")
         try:
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, ensure_ascii=False, indent=2)
@@ -87,16 +110,32 @@ class AppConfig:
                 pass
             raise
 
+    def save(self) -> None:
+        with self._lock:
+            self._save_unlocked()
+
     def get(self, key: str, default: Any = None) -> Any:
-        return self.data.get(key, default)
+        with self._lock:
+            return self.data.get(key, default)
+
+    def snapshot(self) -> Dict[str, Any]:
+        """返回配置的浅拷贝快照，供后台线程只读使用，避免与写线程竞态。"""
+        with self._lock:
+            return copy.deepcopy(self.data)
 
     def set(self, key: str, value: Any) -> None:
-        self.data[key] = value
-        self.save()
+        with self._lock:
+            self.data[key] = value
+            self._save_unlocked()
 
     def set_nested(self, top: str, key: str, value: Any) -> None:
-        self.data.setdefault(top, {})[key] = value
-        self.save()
+        with self._lock:
+            node = self.data.get(top)
+            if not isinstance(node, dict):
+                node = {}
+                self.data[top] = node
+            node[key] = value
+            self._save_unlocked()
 
 
 def _deep_merge(base: dict, override: dict) -> dict:

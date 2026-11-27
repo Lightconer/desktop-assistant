@@ -51,9 +51,12 @@ def main() -> int:
             city = weather_city or cfg.get("weather_city", "石家庄")
 
             def close_persist(key: str):
-                """小组件点关闭 → 持久化关闭该组件并同步。"""
-                return lambda _k: (cfg.set_nested("widgets", key, False),
-                                   self.sync())
+                """小组件点关闭 → 持久化关闭该组件并同步。
+
+                闭包仅用于类型提示，实际以信号携带的 key 为准，避免混淆。
+                """
+                return lambda k: (cfg.set_nested("widgets", k or key, False),
+                                  self.sync())
 
             # 侧边面板（360 风格统一入口）
             if wg.get("panel", True):
@@ -156,13 +159,16 @@ def main() -> int:
             act.triggered.connect(fn)
             menu.addAction(act)
         menu.addSeparator()
-        wg = cfg.get("widgets")
-        for key, label in (("panel", "侧边面板"), ("clock", "时钟"),
-                           ("weather", "天气"), ("monitor", "系统监控")):
+        wg = cfg.get("widgets") or {}
+        # 覆盖全部可切换组件，避免 ball/shelf/todo 无法从菜单关闭
+        for key, label in (("panel", "侧边面板"), ("ball", "悬浮球"), ("clock", "时钟"),
+                           ("weather", "天气"), ("monitor", "系统监控"),
+                           ("shelf", "收纳盒"), ("todo", "事项清单")):
             act = QAction(label, menu)
             act.setCheckable(True)
-            act.setChecked(wg.get(key, True))
-            act.triggered.connect(lambda checked, k=key: (cfg.set_nested("widgets", k, checked), mgr._recreate()))
+            act.setChecked(bool(wg.get(key, False)))
+            act.triggered.connect(
+                lambda checked, k=key: (cfg.set_nested("widgets", k, checked), mgr._recreate()))
             menu.addAction(act)
         menu.addSeparator()
         quit_act = QAction("退出", menu)

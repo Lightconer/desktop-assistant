@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from typing import List, Optional
@@ -30,6 +31,12 @@ def supported() -> bool:
     return sys.platform == "win32"
 
 
+def _shutdown_exe() -> str:
+    """返回 shutdown.exe 绝对路径，避免当前工作目录/PATH 中的同名程序被劫持。"""
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    return os.path.join(root, "System32", "shutdown.exe")
+
+
 def build_command(action: str, seconds: int) -> Optional[List[str]]:
     """构造 Windows shutdown 命令；注销不支持延时，返回立即注销命令。"""
     if action == "sleep":
@@ -37,9 +44,14 @@ def build_command(action: str, seconds: int) -> Optional[List[str]]:
     flag = _ACTION_CMD.get(action)
     if flag is None:
         return None
-    cmd = ["shutdown", flag]
+    try:
+        # 非法/负数秒数统一钳制为 0，并限制在 Windows 允许的最大值内
+        secs = max(0, min(int(seconds), 315360000))
+    except (TypeError, ValueError):
+        secs = 0
+    cmd = [_shutdown_exe(), flag]
     if action != "logout":
-        cmd += ["/t", str(int(max(0, seconds)))]
+        cmd += ["/t", str(secs)]
     return cmd
 
 
@@ -48,7 +60,7 @@ def cancel() -> bool:
     if not supported():
         return False
     try:
-        r = subprocess.run(["shutdown", "/a"], capture_output=True, timeout=5)
+        r = subprocess.run([_shutdown_exe(), "/a"], capture_output=True, timeout=5)
         return r.returncode == 0
     except Exception:
         return False
@@ -61,7 +73,11 @@ def execute(action: str, seconds: int = 0) -> bool:
     if action == "sleep":
         try:
             import ctypes
-            return bool(ctypes.windll.powrprof.SetSuspendState(0, 0, 0))
+            from ctypes import wintypes
+            fn = ctypes.windll.powrprof.SetSuspendState
+            fn.argtypes = [wintypes.BOOL, wintypes.BOOL, wintypes.BOOL]
+            fn.restype = wintypes.BOOL
+            return bool(fn(0, 0, 0))
         except Exception:
             return False
     cmd = build_command(action, seconds)

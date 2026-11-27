@@ -66,9 +66,16 @@ class WeatherWidget(BaseWidget):
         self._thread.start()
 
     def stop(self) -> None:
-        if self._thread is not None:
-            self._thread.quit()
-            self._thread.wait(4000)
+        self._retry.stop()
+        th = self._thread
+        if th is not None:
+            th.quit()
+            # 网络超时 6s，等待需覆盖它；超时则断开结果信号，避免迟到结果更新已关闭组件
+            if not th.wait(7000):
+                try:
+                    th.finished.disconnect(self._clear_thread)
+                except (RuntimeError, TypeError):
+                    pass
             self._thread = None
 
     def closeEvent(self, event) -> None:
@@ -79,6 +86,9 @@ class WeatherWidget(BaseWidget):
         self._thread = None
 
     def _on_result(self, data) -> None:
+        # 关闭后到达的迟到结果直接丢弃
+        if not self.isVisible():
+            return
         if data:
             self.title_label.setText(f"{data['city']} · {data['desc']}")
             self.temp_label.setText(f"{data['temp']}°C")
@@ -87,4 +97,5 @@ class WeatherWidget(BaseWidget):
         else:
             self.temp_label.setText("天气获取失败")
             self.desc_label.setText("将自动重试")
-            self._retry.start(60000)
+            if self.isVisible():
+                self._retry.start(60000)
