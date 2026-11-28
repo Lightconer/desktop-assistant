@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""事项清单小组件：桌面待办事项，支持添加 / 勾选完成 / 删除，JSON 持久化。"""
+"""事项清单小组件：桌面待办事项，支持添加 / 勾选完成，JSON 持久化。"""
 
 from __future__ import annotations
 
-from typing import List
+from typing import List, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -17,18 +17,22 @@ from PySide6.QtWidgets import (
 )
 
 from ..todo_store import TodoStore
+from ..ui_state import UiState
+from . import theme as theme_mod
 from .base_widget import BaseWidget
 
 
 class TodoWidget(BaseWidget):
-    def __init__(self, todo_path: str = "", key: str = "todo", parent=None):
-        super().__init__(key, "事项清单", parent)
+    def __init__(self, todo_path: str = "", key: str = "todo", parent=None,
+                 ui: Optional[UiState] = None):
+        super().__init__(key, "事项清单", parent, ui=ui,
+                         min_size=(210, 200), default_size=(248, 300))
         self.store = TodoStore.for_path(todo_path)
         self.todo_path = self.store.path
         self.items: List[dict] = []
         self._rendering = False
-        self.setFixedSize(248, 300)
         self._build_ui()
+        self.apply_settings()
         self._sync_from_store()
         self.store.subscribe(self._sync_from_store)
 
@@ -38,11 +42,9 @@ class TodoWidget(BaseWidget):
         layout.setSpacing(6)
 
         head = QHBoxLayout()
-        title = QLabel("事项清单")
-        title.setStyleSheet("color:#ffffff;font-size:14px;font-weight:bold;background:transparent;")
+        self.title_label = QLabel("事项清单")
         self.count_label = QLabel("")
-        self.count_label.setStyleSheet("color:#8fb4dd;font-size:12px;background:transparent;")
-        head.addWidget(title)
+        head.addWidget(self.title_label)
         head.addStretch(1)
         head.addWidget(self.count_label)
         layout.addLayout(head)
@@ -50,28 +52,30 @@ class TodoWidget(BaseWidget):
         row = QHBoxLayout()
         self.input = QLineEdit()
         self.input.setPlaceholderText("添加待办事项…")
-        self.input.setStyleSheet(
-            "background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.2);"
-            "border-radius:7px;padding:5px 8px;color:#fff;font-size:13px;")
         self.input.returnPressed.connect(self.add_item)
-        add_btn = QPushButton("添加")
-        add_btn.setStyleSheet(
-            "background:#2f6bff;color:#fff;border:none;border-radius:7px;padding:5px 12px;font-size:13px;")
-        add_btn.clicked.connect(self.add_item)
+        self.add_btn = QPushButton("添加")
+        self.add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_btn.clicked.connect(self.add_item)
         row.addWidget(self.input, 1)
-        row.addWidget(add_btn)
+        row.addWidget(self.add_btn)
         layout.addLayout(row)
 
         self.list = QListWidget()
-        self.list.setStyleSheet(
-            "background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.14);"
-            "border-radius:8px;color:#eef4fb;font-size:13px;")
         self.list.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.list, 1)
 
-        self.setStyleSheet("background-color:rgba(20,30,45,0.78);"
-                           "border-radius:14px;border:1px solid rgba(255,255,255,0.18);")
+    # ------------------------------------------------------------ 外观
+    def _apply_theme(self, t: theme_mod.Theme) -> None:
+        self.title_label.setStyleSheet(
+            f"color:{t.text};font-size:14px;font-weight:bold;background:transparent;")
+        self.count_label.setStyleSheet(
+            f"color:{t.text_dim};font-size:12px;background:transparent;")
+        self.add_btn.setStyleSheet(
+            f"QPushButton{{background:{t.accent};color:#ffffff;border:none;"
+            f"border-radius:7px;padding:5px 12px;font-size:13px;}}"
+            f"QPushButton:hover{{background:{t.accent};}}")
 
+    # ------------------------------------------------------------ 数据
     def add_item(self) -> None:
         text = self.input.text().strip()
         if not text:

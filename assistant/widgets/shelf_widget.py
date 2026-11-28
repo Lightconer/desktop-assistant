@@ -12,6 +12,8 @@ from PySide6.QtWidgets import QLabel, QVBoxLayout
 
 from ..organizer import DesktopOrganizer, FileItem
 from ..rules import RuleManager
+from ..ui_state import UiState
+from . import theme as theme_mod
 from .base_widget import BaseWidget
 
 
@@ -23,43 +25,47 @@ class ShelfWidget(BaseWidget):
 
     def __init__(self, desktop_dir: str, rules: RuleManager,
                  log_cb: Optional[Callable[[str], None]] = None, key: str = "shelf",
-                 parent=None):
-        super().__init__(key, "收纳盒", parent)
+                 parent=None, ui: Optional[UiState] = None):
+        super().__init__(key, "收纳盒", parent, ui=ui,
+                         min_size=(110, 100), default_size=(132, 128))
         self.desktop_dir = desktop_dir
         self.rules = rules
         self._log_cb = log_cb
         self.shelf_count = 0
-        self.setFixedSize(132, 128)
         self.setAcceptDrops(True)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(4)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(3)
         self.title_label = QLabel("收纳盒")
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.title_label.setStyleSheet(
-            "color:#ffffff;font-size:14px;font-weight:bold;background:transparent;")
         self.count_label = QLabel("已收纳 0 个")
         self.count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.count_label.setStyleSheet(
-            "color:#cfe2fa;font-size:12px;background:transparent;")
         self.hint_label = QLabel("拖入文件自动归类")
         self.hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.hint_label.setStyleSheet(
-            "color:#8fb4dd;font-size:11px;background:transparent;")
+        self.hint_label.setWordWrap(True)
         layout.addWidget(self.title_label)
         layout.addWidget(self.count_label)
         layout.addWidget(self.hint_label)
         layout.addStretch(1)
 
-        self.setStyleSheet("background-color:rgba(20,30,45,0.72);"
-                           "border-radius:14px;border:1px solid rgba(255,255,255,0.18);")
+        self.apply_settings()
 
+    # ------------------------------------------------------------ 外观
+    def _apply_theme(self, t: theme_mod.Theme) -> None:
+        self.title_label.setStyleSheet(
+            f"color:{t.text};font-size:13px;font-weight:bold;background:transparent;")
+        self.count_label.setStyleSheet(
+            f"color:{t.text_dim};font-size:12px;background:transparent;")
+        self.hint_label.setStyleSheet(
+            f"color:{t.text_dim};font-size:11px;background:transparent;")
+
+    # ------------------------------------------------------------ 拖放收纳
     def _log(self, msg: str) -> None:
         if self._log_cb:
             try:
                 self._log_cb(msg)
-            except Exception:
+            except Exception:  # noqa: BLE001 日志回调异常不影响收纳
                 pass
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:

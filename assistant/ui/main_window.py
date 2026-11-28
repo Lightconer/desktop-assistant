@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QProgressDialog,
     QPushButton,
     QPlainTextEdit,
+    QSlider,
     QSpinBox,
     QTabWidget,
     QTableWidget,
@@ -39,6 +40,8 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import AppConfig
+from ..ui_state import UiState, OPACITY_MAX, OPACITY_MIN
+from ..widgets import theme as theme_mod
 from ..organizer import DesktopOrganizer
 from ..rules import RuleManager
 from ..accelerate import one_click_clean
@@ -265,12 +268,14 @@ class _UpdateDownloadThread(QThread):
 
 class MainWindow(QMainWindow):
     widgetPrefsChanged = Signal()
+    layoutReset = Signal()      # 重置所有小组件位置与大小
     wallChanged = Signal(str)   # 壁纸轮播线程 → 主线程安全通知
     logMessage = Signal(str)    # 后台线程日志 → 主线程安全追加
 
-    def __init__(self, config: AppConfig):
+    def __init__(self, config: AppConfig, ui: Optional[UiState] = None):
         super().__init__()
         self.cfg = config
+        self.ui = ui or UiState(config)
         self.rules = RuleManager()
         self.desktop_dir = self._resolve_desktop()
         self.organizer = DesktopOrganizer(self.desktop_dir, self.rules)
@@ -295,6 +300,8 @@ class MainWindow(QMainWindow):
             lambda p: toast_like(self, f"壁纸已自动切换：{os.path.basename(p)}"))
         self._build_ui()
         self._load_settings()
+        # 组件右键菜单改了主题/透明度时，回填设置页控件
+        self.ui.subscribe(self._sync_appearance_controls)
         self.scan_organize()
         self._init_fast_search()
         # 启动后延迟静默检查更新：有新版才提示，不打扰日常使用
@@ -328,8 +335,16 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self._update_progress = None
-        # 先并行发出停止请求，再统一等待，避免逐个 wait 串行阻塞
-        running = [th for th in threads if th and th.isRunning()]
+        # 先并行发出停止请求，再统一等待，避免逐个 wait 串行阻塞。
+        # 已结束的线程会被 deleteLater 销毁，此时再访问其方法会抛 RuntimeError，
+        # 必须逐项兜住，否则关闭主窗口会直接崩在 closeEvent 里。
+        running = []
+        for th in threads:
+            try:
+                if th and th.isRunning():
+                    running.append(th)
+            except RuntimeError:
+                continue
         for th in running:
             if hasattr(th, "cancel"):
                 try:
@@ -337,9 +352,15 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
             else:
-                th.quit()
+                try:
+                    th.quit()
+                except RuntimeError:
+                    pass
         for th in running:
-            th.wait(1500)
+            try:
+                th.wait(1500)
+            except RuntimeError:
+                pass
         mgr = getattr(self, "wall_mgr", None)
         if mgr:
             mgr.shutdown()
@@ -864,6 +885,7 @@ class MainWindow(QMainWindow):
         self.auto_start_cb = QCheckBox("开机自动启动")
         root.addWidget(self.auto_start_cb)
 
+        root.addWidget(self._build_appearance_group())
         root.addWidget(self._build_update_group())
 
         save_btn = QPushButton("保存设置")
@@ -872,6 +894,94 @@ class MainWindow(QMainWindow):
         root.addWidget(save_btn)
         root.addStretch(1)
         return w
+
+    def _build_appearance_group(self) -> QWidget:
+        """外观与交互：主题皮肤、不透明度、磁吸、重置布局。"""
+        box = QGroupBox("外观与交互")
+        lay = QVBoxLayout(box)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("主题皮肤："))
+        self.theme_combo = QComboBox()
+        for key, name in theme_mod.list_themes():
+            self.theme_combo.addItem(name, key)
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
+        row.addWidget(self.theme_combo, 1)
+        lay.addLayout(row)
+
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("窗口不透明度："))
+        self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.opacity_slider.setRange(OPACITY_MIN, OPACITY_MAX)
+        self.opacity_slider.valueChanged.connect(self._on_opacity_changed)
+        self.opacity_value_label = QLabel(f"{self.ui.opacity_percent}%")
+        self.opacity_value_label.setFixedWidth(44)
+        row2.addWidget(self.opacity_slider, 1)
+        row2.addWidget(self.opacity_value_label)
+        lay.addLayout(row2)
+
+        self.snap_cb = QCheckBox("拖动时磁吸对齐屏幕边缘和其他组件")
+        self.snap_cb.toggled.connect(self._on_snap_toggled)
+        lay.addWidget(self.snap_cb)
+
+        row3 = QHBoxLayout()
+        self.reset_layout_btn = QPushButton("重置所有组件位置与大小")
+        self.reset_layout_btn.clicked.connect(self._on_reset_layout)
+        row3.addWidget(self.reset_layout_btn)
+        row3.addStretch(1)
+        lay.addLayout(row3)
+
+        tip = QLabel("拖动组件任意边缘可调整大小；右键组件可单独设置置顶、锁定、主题与透明度。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#7a8899;")
+        lay.addWidget(tip)
+        return box
+
+    # -------------------------------------------------------- 外观交互回调
+    def _on_theme_changed(self, index: int) -> None:
+        key = self.theme_combo.itemData(index)
+        if key:
+            self.ui.set_theme(str(key))
+
+    def _on_opacity_changed(self, value: int) -> None:
+        self.opacity_value_label.setText(f"{value}%")
+        self.ui.set_opacity_percent(int(value))
+
+    def _on_snap_toggled(self, on: bool) -> None:
+        self.ui.set_snap(bool(on))
+
+    def _on_reset_layout(self) -> None:
+        ret = QMessageBox.question(
+            self, "重置布局",
+            "将清空所有小组件的位置与大小记忆，并恢复默认布局。是否继续？")
+        if ret != QMessageBox.StandardButton.Yes:
+            return
+        self.layoutReset.emit()
+        toast_like(self, "已重置组件布局")
+
+    def _sync_appearance_controls(self) -> None:
+        """主题/透明度被组件右键菜单改动后，回填设置页控件。"""
+        combo = getattr(self, "theme_combo", None)
+        slider = getattr(self, "opacity_slider", None)
+        snap = getattr(self, "snap_cb", None)
+        if combo is None:
+            return
+        widgets = [w for w in (combo, slider, snap) if w is not None]
+        for w in widgets:
+            w.blockSignals(True)
+        try:
+            idx = combo.findData(self.ui.theme_key)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            if slider is not None:
+                slider.setValue(self.ui.opacity_percent)
+            if self.opacity_value_label is not None:
+                self.opacity_value_label.setText(f"{self.ui.opacity_percent}%")
+            if snap is not None:
+                snap.setChecked(self.ui.snap)
+        finally:
+            for w in widgets:
+                w.blockSignals(False)
 
     def _build_update_group(self) -> QWidget:
         """软件更新区域：显示版本、手动检查、下载并自替换。"""
@@ -910,6 +1020,7 @@ class MainWindow(QMainWindow):
         self.dry_cb.setChecked(bool(self.cfg.get("dry_run", True)))
         upd = self.cfg.get("update") or {}
         self.auto_update_cb.setChecked(bool(upd.get("check_on_start", True)))
+        self._sync_appearance_controls()
 
     def _save_settings(self) -> None:
         for key, cb in (("panel", self.wg_panel_cb), ("ball", self.wg_ball_cb),

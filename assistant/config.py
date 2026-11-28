@@ -37,6 +37,13 @@ DEFAULTS: Dict[str, Any] = {
         "interval": 600,         # 轮播间隔（秒）
     },
     "auto_start": False,         # 开机自启
+    "ui": {                      # 外观与交互
+        "theme": "deep",         # 主题皮肤 key（见 widgets/theme.py）
+        "opacity": 96,           # 窗口不透明度（50~100）
+        "snap": True,            # 拖动时磁吸对齐
+        "snap_distance": 14,     # 磁吸触发距离（像素）
+        "geometry": {},          # 各小组件位置与大小 {key: [x, y, w, h]}
+    },
     "update": {
         "check_on_start": True,  # 启动后静默检查更新
         "skip_version": "",      # 用户选择跳过的版本号，不再提示

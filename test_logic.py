@@ -406,6 +406,106 @@ def main():
     check(AppConfig(os.path.join(tmp, "cfg_update.json")).get("update")["skip_version"]
           == "1.4.0", "跳过版本可持久化")
 
+    print("== 23. 主题皮肤 / 磁吸 / 缩放 / 几何记忆 ==")
+    from assistant.widgets import theme as _theme
+    from assistant.widgets.interaction import (
+        Rect as _R, anchor_position, clamp_rect, hit_zone, resized, snap_offset,
+        zone_to_cursor)
+    from assistant.ui_state import UiState
+
+    keys23 = [k for k, _n in _theme.list_themes()]
+    check(len(keys23) >= 6 and len(set(keys23)) == len(keys23), "内置主题数量与唯一性")
+    check(_theme.is_valid("mist") and not _theme.is_valid("nope"), "主题合法性判断")
+    check(_theme.get_theme("nope").key == _theme.DEFAULT_THEME, "未知主题回落到默认")
+    check(_theme.parse_color("rgba(10,20,30,0.5)") == (10, 20, 30, 128), "rgba 颜色解析")
+    check(_theme.parse_color("#4f8cff") == (79, 140, 255, 255), "十六进制颜色解析")
+    check(_theme.parse_color("#804f8cff") == (128, 79, 140, 255),
+          "8 位十六进制按 #AARRGGBB 解析")
+    check(_theme.parse_color("bogus") == (255, 255, 255, 255), "非法颜色回落到白色")
+    check(all(_theme.THEMES[k].accent in _theme.controls_qss(_theme.THEMES[k]) for k in keys23),
+          "每套主题都能生成含强调色的样式表")
+    check(_theme.THEMES["mist"].sheen_alpha() > _theme.THEMES["deep"].sheen_alpha(),
+          "浅色主题高光更强")
+    check(len({_theme.THEMES[k].bg_top for k in keys23}) == len(keys23), "各主题底色互不相同")
+
+    # 缩放命中区域
+    check(hit_zone(50, 50, 200, 120, 7) == "", "窗口中央不触发缩放")
+    check(hit_zone(2, 50, 200, 120, 7) == "w", "命中左边缘")
+    check(hit_zone(198, 50, 200, 120, 7) == "e", "命中右边缘")
+    check(hit_zone(50, 1, 200, 120, 7) == "n", "命中上边缘")
+    check(hit_zone(50, 119, 200, 120, 7) == "s", "命中下边缘")
+    check(hit_zone(1, 1, 200, 120, 7) == "nw", "命中左上角")
+    check(hit_zone(199, 119, 200, 120, 7) == "se", "命中右下角")
+    check(hit_zone(2, 10, 10, 20, 7) == "w", "小窗口边距自动收窄仍可缩放")
+    check(zone_to_cursor("n") == "vsplit" and zone_to_cursor("se") == "fdsize"
+          and zone_to_cursor("x") == "arrow", "缩放方向映射到光标")
+
+    # 八向缩放
+    r0 = _R(100, 100, 200, 120)
+    check(resized(r0, "e", 40, 0, 120, 80) == _R(100, 100, 240, 120), "右边缘拉伸")
+    check(resized(r0, "w", 40, 0, 120, 80) == _R(140, 100, 160, 120), "左边缘拉伸时右边固定")
+    check(resized(r0, "w", 400, 0, 120, 80) == _R(180, 100, 120, 120), "左边缘不突破最小宽度")
+    check(resized(r0, "se", 30, 20, 120, 80) == _R(100, 100, 230, 140), "右下角同时拉伸")
+    check(resized(r0, "n", 0, 900, 120, 80) == _R(100, 140, 200, 80), "上边缘不突破最小高度")
+    check(resized(r0, "", 50, 50, 120, 80) == r0, "无方向时矩形不变")
+
+    # 磁吸
+    scr = _R(0, 0, 1920, 1040)
+    dx, _dy, sx, _sy = snap_offset(_R(9, 300, 200, 120), scr, [], 14)
+    check((dx, sx) == (-9, True), "靠近屏幕左边缘时磁吸")
+    dx, _dy, sx, _sy = snap_offset(_R(1714, 300, 200, 120), scr, [], 14)
+    check((dx, sx) == (6, True), "右边缘贴齐屏幕")
+    dx, _dy, sx, _sy = snap_offset(_R(400, 300, 200, 120), scr, [], 14)
+    check((dx, sx) == (0, False), "远离边缘不磁吸")
+    other23 = _R(600, 260, 300, 200)
+    dx, _dy, sx, _sy = snap_offset(_R(610, 320, 200, 120), scr, [other23], 14)
+    check((dx, sx) == (-10, True), "与其它组件左边缘对齐")
+    far23 = _R(600, 900, 300, 100)
+    dx, _dy, sx, _sy = snap_offset(_R(610, 320, 200, 120), scr, [far23], 14)
+    check((dx, sx) == (0, False), "相距过远的组件不参与对齐")
+    near23 = _R(300, 500, 240, 160)
+    check(snap_offset(_R(310, 384, 200, 120), scr, [near23], 14) == (-10, -4, True, True),
+          "贴住另一个组件的左下角")
+    check(snap_offset(_R(9, 300, 200, 120), scr, [], 0) == (0, 0, False, False),
+          "磁吸关闭时不吸附")
+
+    # 边界收拢与停靠
+    check(clamp_rect(_R(-50, -20, 200, 120), scr) == _R(0, 0, 200, 120), "越界收回左上")
+    check(clamp_rect(_R(1850, 1000, 200, 120), scr) == _R(1720, 920, 200, 120),
+          "越界收回右下")
+    check(clamp_rect(_R(10, 10, 3000, 2000), scr) == _R(0, 0, 1920, 1040),
+          "超过屏幕尺寸时收缩到屏幕大小")
+    check(anchor_position(_R(0, 0, 340, 600), scr, "right")[0] == 1580, "右侧停靠横坐标")
+
+    # 界面偏好持久化
+    ui_cfg = os.path.join(tmp, "cfg_ui.json")
+    u23 = UiState(AppConfig(ui_cfg))
+    check(u23.theme_key == "deep" and u23.snap and u23.opacity_percent == 96,
+          "界面偏好默认值")
+    u23.set_theme("mist")
+    check(UiState(AppConfig(ui_cfg)).theme_key == "mist", "主题可持久化")
+    u23.set_opacity_percent(10)
+    check(u23.opacity_percent == 50, "不透明度下限收敛")
+    u23.set_opacity_percent(1000)
+    check(u23.opacity_percent == 100, "不透明度上限收敛")
+    u23.set_theme("nope")
+    check(u23.theme_key == "mist", "非法主题被忽略")
+    u23.save_geometry("clock", 120, 80, 200, 120)
+    geo23 = UiState(AppConfig(ui_cfg)).load_geometry("clock")
+    check(geo23 is not None and geo23.as_tuple() == (120, 80, 200, 120),
+          "组件位置与大小可持久化")
+    check(u23.load_geometry("missing") is None, "无记录时返回 None")
+    u23.save_geometry("bad", 0, 0, 10, 10)
+    check(u23.load_geometry("bad") is None, "异常的过小尺寸被忽略")
+    hits23 = []
+    u23.subscribe(lambda: hits23.append(1))
+    u23.set_theme("sand")
+    check(len(hits23) == 1, "主题变更通知订阅者")
+    u23.set_theme("sand")
+    check(len(hits23) == 1, "重复设置同一主题不重复通知")
+    u23.reset_layout()
+    check(u23.load_geometry("clock") is None, "重置布局清空位置记忆")
+
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n结果: 通过 {PASS} 项, 失败 {FAIL} 项")
     if FAILED_ITEMS:

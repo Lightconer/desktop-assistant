@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, QThread, QTimer, Signal
+from typing import Optional
+
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import QLabel, QVBoxLayout
 
+from ..ui_state import UiState
 from ..weather import get_weather
+from . import theme as theme_mod
 from .base_widget import BaseWidget
 
 
@@ -22,35 +26,55 @@ class _WeatherWorker(QObject):
 
 
 class WeatherWidget(BaseWidget):
-    def __init__(self, city: str, key: str = "weather", parent=None):
-        super().__init__(key, "天气", parent)
+    def __init__(self, city: str, key: str = "weather", parent=None,
+                 ui: Optional[UiState] = None):
+        super().__init__(key, "天气", parent, ui=ui,
+                         min_size=(180, 92), default_size=(220, 110))
         self.city = city
-        self.setFixedSize(220, 110)
+
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(2)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(0)
 
         self.title_label = QLabel(city)
-        self.title_label.setStyleSheet(
-            "color:#ffffff;font-size:14px;font-weight:bold;background:transparent;")
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
         self.temp_label = QLabel("获取中…")
-        self.temp_label.setStyleSheet(
-            "color:#ffffff;font-size:30px;font-weight:bold;background:transparent;")
         self.desc_label = QLabel("")
-        self.desc_label.setStyleSheet("color:#dfe9ff;font-size:13px;background:transparent;")
-        layout.addWidget(self.title_label)
-        layout.addWidget(self.temp_label)
-        layout.addWidget(self.desc_label)
-
-        self.setStyleSheet("background-color:rgba(20,30,45,0.72);"
-                           "border-radius:14px;border:1px solid rgba(255,255,255,0.18);")
+        layout.addWidget(self.title_label, 1)
+        layout.addWidget(self.temp_label, 3)
+        layout.addWidget(self.desc_label, 1)
 
         self._thread = None
         self._retry = QTimer(self)
         self._retry.setSingleShot(True)
         self._retry.timeout.connect(self.refresh)
+
+        self.apply_settings()
         self.refresh()
 
+    # ------------------------------------------------------------ 外观
+    def _apply_theme(self, t: theme_mod.Theme) -> None:
+        self.title_label.setStyleSheet(
+            f"color:{t.text};font-size:13px;font-weight:bold;background:transparent;")
+        self.temp_label.setStyleSheet(
+            f"color:{t.text};background:transparent;")
+        self.desc_label.setStyleSheet(
+            f"color:{t.text_dim};font-size:12px;background:transparent;")
+        self._rescale_fonts()
+
+    def _rescale_fonts(self) -> None:
+        w = max(1, self.width())
+        px = max(18, min(64, int(w * 0.135)))
+        f = self.temp_label.font()
+        f.setPixelSize(px)
+        f.setBold(True)
+        self.temp_label.setFont(f)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._rescale_fonts()
+
+    # ------------------------------------------------------------ 数据
     def refresh(self) -> None:
         if self._thread is not None:
             return

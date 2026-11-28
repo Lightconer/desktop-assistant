@@ -17,7 +17,7 @@ import zlib
 from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QFileInfo, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication
+from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QFileIconProvider,
     QGridLayout,
@@ -26,8 +26,10 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -36,7 +38,10 @@ from PySide6.QtWidgets import (
 from ..lunar import solar_to_lunar
 from ..rules import RuleManager
 from ..todo_store import TodoStore
+from ..ui_state import UiState
+from . import theme as theme_mod
 from .base_widget import BaseWidget
+from .interaction import Rect, anchor_position, clamp_rect
 
 PANEL_REFRESH_MS = 30 * 1000          # 桌面文件自动刷新间隔
 EYE_REST_MS = 45 * 60 * 1000          # 护眼提醒间隔（45 分钟）
@@ -65,13 +70,6 @@ TOOLS = [
 
 WEEKDAY_CN = ("一", "二", "三", "四", "五", "六", "日")
 
-_PANEL_QSS = (
-    "background-color:rgba(22,32,48,0.92);"
-    "border-radius:16px;border:1px solid rgba(255,255,255,0.16);"
-)
-_LABEL_QSS = "color:#e8f1ff;background:transparent;"
-_DIM_QSS = "color:#9db8d8;background:transparent;"
-
 
 def fortune_for_date(date_key: str) -> Tuple[str, str]:
     """按日期确定性地给出「今日运势」（同一天结果相同）。"""
@@ -88,8 +86,10 @@ class SidePanel(BaseWidget):
     message = Signal(str)             # 日志消息
 
     def __init__(self, desktop_dir: str, rules: RuleManager,
-                 todo_path: str = "", key: str = "panel", parent=None):
-        super().__init__(key, "桌面助手", parent)
+                 todo_path: str = "", key: str = "panel", parent=None,
+                 ui: Optional[UiState] = None):
+        super().__init__(key, "桌面助手", parent, ui=ui,
+                         min_size=(300, 480), default_size=(340, 660))
         self.desktop_dir = desktop_dir
         self.rules = rules
         self.store = TodoStore.for_path(todo_path)
@@ -104,8 +104,8 @@ class SidePanel(BaseWidget):
         self._file_fingerprint: Optional[Tuple] = None
         self._icon_cache: Dict[str, object] = {}
 
-        self.setFixedSize(340, 660)
         self._build_ui()
+        self.apply_settings()
         self._sync_todo()
         self.store.subscribe(self._sync_todo)
 
@@ -131,56 +131,50 @@ class SidePanel(BaseWidget):
 
         # 标题栏
         head = QHBoxLayout()
-        title = QLabel("桌面助手")
-        title.setStyleSheet("color:#ffffff;font-size:15px;font-weight:bold;background:transparent;")
-        head.addWidget(title)
+        self.title_label = QLabel("桌面助手")
+        head.addWidget(self.title_label)
         head.addStretch(1)
+        self._header_buttons: List[QPushButton] = []
         for text, tip, key in (("🔍", "快捷搜索", "search"), ("⚙", "设置", "settings")):
             b = QPushButton(text)
             b.setFixedSize(30, 26)
             b.setToolTip(tip)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet("QPushButton{background:transparent;border:none;color:#cfe2fa;"
-                            "font-size:14px;}QPushButton:hover{color:#ffffff;}")
+            b.setFlat(True)
             b.clicked.connect(lambda _=False, k=key: self.toolRequested.emit(k))
             head.addWidget(b)
+            self._header_buttons.append(b)
         root.addLayout(head)
 
         # 大时钟
         self.time_label = QLabel("--:--:--")
         self.time_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.time_label.setStyleSheet(
-            "color:#ffffff;font-size:40px;font-weight:bold;background:transparent;")
         root.addWidget(self.time_label)
 
         self.date_label = QLabel("")
         self.date_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.date_label.setStyleSheet(_DIM_QSS + "font-size:12px;")
         root.addWidget(self.date_label)
 
         fortune_row = QHBoxLayout()
         self.fortune_label = QLabel("")
-        self.fortune_label.setStyleSheet("color:#ffd479;font-size:12px;background:transparent;")
         self.fortune_label.setCursor(Qt.CursorShape.PointingHandCursor)
         self.fortune_label.mousePressEvent = lambda _e: self._show_fortune_detail()
         fortune_row.addWidget(self.fortune_label)
         fortune_row.addStretch(1)
         root.addLayout(fortune_row)
 
-        # 快捷工具宫格（4 列）
+        # 快捷工具宫格（4 列，随窗口宽度伸缩）
         grid = QGridLayout()
         grid.setSpacing(6)
         self._tool_buttons: Dict[str, QPushButton] = {}
         for i, (act, icon, label) in enumerate(TOOLS):
             b = QPushButton(f"{icon}\n{label}")
-            b.setFixedSize(74, 52)
+            b.setMinimumSize(58, 44)
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet(
-                "QPushButton{background:rgba(255,255,255,0.08);border:none;border-radius:9px;"
-                "color:#e8f1ff;font-size:11px;}"
-                "QPushButton:hover{background:rgba(255,255,255,0.16);}")
             b.clicked.connect(lambda _=False, a=act: self._on_tool(a))
             grid.addWidget(b, i // 4, i % 4)
+            grid.setColumnStretch(i % 4, 1)
             self._tool_buttons[act] = b
         grid_item = QWidget()
         grid_item.setStyleSheet("background:transparent;")
@@ -191,31 +185,60 @@ class SidePanel(BaseWidget):
         todo_row = QHBoxLayout()
         self.todo_input = QLineEdit()
         self.todo_input.setPlaceholderText("⊕ 添加待办事项，回车确认")
-        self.todo_input.setStyleSheet(
-            "background:rgba(255,255,255,0.10);border:none;border-radius:9px;"
-            "padding:7px 10px;color:#fff;font-size:12px;")
         self.todo_input.returnPressed.connect(self._add_todo)
         todo_row.addWidget(self.todo_input, 1)
         root.addLayout(todo_row)
 
         self.todo_list = QListWidget()
         self.todo_list.setMaximumHeight(96)
-        self.todo_list.setStyleSheet(
-            "background:rgba(255,255,255,0.06);border:none;border-radius:9px;"
-            "color:#eef4fb;font-size:12px;")
         self.todo_list.itemClicked.connect(self._toggle_todo)
         root.addWidget(self.todo_list)
 
         # 桌面文件分类速览
         self.file_tabs = QTabWidget()
         self.file_tabs.setDocumentMode(True)
-        self.file_tabs.setStyleSheet(
-            "QTabWidget::pane{border:none;background:rgba(255,255,255,0.05);border-radius:9px;}"
-            "QTabBar::tab{background:transparent;color:#9db8d8;padding:5px 14px;font-size:12px;}"
-            "QTabBar::tab:selected{color:#ffffff;border-bottom:2px solid #4f8cff;}")
         root.addWidget(self.file_tabs, 1)
 
-        self.setStyleSheet(_PANEL_QSS)
+    # ------------------------------------------------------------------ 外观
+    def _apply_theme(self, t: theme_mod.Theme) -> None:
+        self.title_label.setStyleSheet(
+            f"color:{t.text};font-size:15px;font-weight:bold;background:transparent;")
+        for b in self._header_buttons:
+            b.setStyleSheet(
+                f"QPushButton{{background:transparent;border:none;color:{t.text_dim};"
+                f"font-size:14px;}}"
+                f"QPushButton:hover{{color:{t.text};}}")
+        self.time_label.setStyleSheet(f"color:{t.text};background:transparent;")
+        self.date_label.setStyleSheet(f"color:{t.text_dim};font-size:12px;background:transparent;")
+        self.fortune_label.setStyleSheet(
+            f"color:{t.accent};font-size:12px;background:transparent;")
+        self._restyle_tools(t)
+        self._rescale_fonts()
+
+    def _restyle_tools(self, t: theme_mod.Theme) -> None:
+        for act, b in self._tool_buttons.items():
+            active = act == "eye" and self._eye_on
+            bg = t.accent if active else t.surface
+            hover = t.accent if active else t.surface_hover
+            color = "#ffffff" if active else t.text
+            b.setStyleSheet(
+                f"QPushButton{{background:{bg};border:none;border-radius:9px;"
+                f"color:{color};font-size:11px;}}"
+                f"QPushButton:hover{{background:{hover};}}")
+
+    def _rescale_fonts(self) -> None:
+        h = max(1, self.height())
+        px = max(22, min(72, int(h * 0.062)))
+        f = self.time_label.font()
+        f.setPixelSize(px)
+        f.setBold(True)
+        self.time_label.setFont(f)
+        # 窗口拉高后待办列表跟着变长，避免出现大片空白
+        self.todo_list.setMaximumHeight(max(88, min(220, int(h * 0.15))))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._rescale_fonts()
 
     # ------------------------------------------------------------------ 时钟
     def _tick_clock(self) -> None:
@@ -259,11 +282,7 @@ class SidePanel(BaseWidget):
 
     def _toggle_eye(self) -> None:
         self._eye_on = not self._eye_on
-        b = self._tool_buttons["eye"]
-        b.setStyleSheet(
-            "QPushButton{background:" + ("#2f6bff" if self._eye_on else "rgba(255,255,255,0.08)")
-            + ";border:none;border-radius:9px;color:#e8f1ff;font-size:11px;}"
-            "QPushButton:hover{background:rgba(255,255,255,0.16);}")
+        self._restyle_tools(self._theme)
         if self._eye_on:
             self._eye_timer.start(EYE_REST_MS)
             self.message.emit("健康护眼已开启：每 45 分钟提醒休息。")
@@ -355,7 +374,6 @@ class SidePanel(BaseWidget):
         self.file_tabs.clear()
         for cat in cats:
             lw = QListWidget()
-            lw.setStyleSheet("background:transparent;border:none;color:#e8f1ff;font-size:12px;")
             lw.itemDoubleClicked.connect(self._open_file_item)
             for name, path in groups[cat]:
                 it = QListWidgetItem(name)
@@ -380,7 +398,6 @@ class SidePanel(BaseWidget):
         self.file_tabs.blockSignals(False)
         if not cats:
             empty = QListWidget()
-            empty.setStyleSheet("background:transparent;border:none;color:#9db8d8;")
             empty.addItem(QListWidgetItem("桌面上暂无可分类文件"))
             self.file_tabs.addTab(empty, "空")
 
@@ -394,18 +411,14 @@ class SidePanel(BaseWidget):
 
     # ------------------------------------------------------------------ 布局
     def dock_right(self) -> None:
-        """停靠到屏幕右侧（首次显示时调用）。"""
-        screen = QGuiApplication.primaryScreen()
-        if screen is None:
-            return
-        g = screen.availableGeometry()
-        self.move(g.right() - self.width() - 6,
-                  g.top() + max(24, (g.height() - self.height()) // 3))
+        """停靠到屏幕右侧（首次显示且没有历史位置时调用）。"""
+        screen = self._screen_rect()
+        x, y = anchor_position(
+            Rect(0, 0, self.width(), self.height()), screen, "right")
+        r = clamp_rect(Rect(x, y, self.width(), self.height()), screen)
+        self.move(r.x, r.y)
 
-    def _make_menu(self):
-        menu = super()._make_menu()
-        menu.addSeparator()
+    def _extra_menu(self, menu: QMenu) -> None:
         refresh = QAction("刷新桌面文件", menu)
-        refresh.triggered.connect(self.refresh_files)
+        refresh.triggered.connect(lambda: self.refresh_files(force=True))
         menu.addAction(refresh)
-        return menu

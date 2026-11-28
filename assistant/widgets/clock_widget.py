@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""时钟小组件：时间 + 日期 + 农历（节日提醒），支持大字体显示。"""
+"""时钟小组件：时间 + 日期 + 农历，字体随窗口大小自动缩放。"""
 
 from __future__ import annotations
 
@@ -8,21 +8,28 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QLabel, QVBoxLayout
+from PySide6.QtWidgets import QLabel, QMenu, QVBoxLayout
 
 from ..lunar import solar_to_lunar
+from ..ui_state import UiState
+from . import theme as theme_mod
 from .base_widget import BaseWidget
 
 
 class ClockWidget(BaseWidget):
     def __init__(self, key: str = "clock", big: bool = False,
-                 on_big_change: Optional[Callable[[bool], None]] = None, parent=None):
-        super().__init__(key, "时钟", parent)
-        self.big = big
+                 on_big_change: Optional[Callable[[bool], None]] = None,
+                 parent=None, ui: Optional[UiState] = None):
+        big_flag = bool(big)
+        default = (300, 152) if big_flag else (190, 108)
+        super().__init__(key, "时钟", parent, ui=ui,
+                         min_size=(150, 78), default_size=default)
+        self.big = big_flag
         self.on_big_change = on_big_change
+
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 10, 16, 10)
-        layout.setSpacing(2)
+        layout.setContentsMargins(14, 8, 14, 8)
+        layout.setSpacing(0)
 
         self.time_label = QLabel("--:--:--")
         self.time_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -30,35 +37,54 @@ class ClockWidget(BaseWidget):
         self.date_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lunar_label = QLabel("")
         self.lunar_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lunar_label.setStyleSheet("color:#cfe2fa;font-size:12px;background:transparent;")
-        layout.addWidget(self.time_label)
-        layout.addWidget(self.date_label)
-        layout.addWidget(self.lunar_label)
+        layout.addWidget(self.time_label, 3)
+        layout.addWidget(self.date_label, 1)
+        layout.addWidget(self.lunar_label, 1)
 
-        self.setStyleSheet("background-color:rgba(20,30,45,0.72);"
-                           "border-radius:14px;border:1px solid rgba(255,255,255,0.18);")
-        self._apply_style()
-
+        self._lunar_cache: tuple = ("", "")
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
         self._timer.start(1000)
-        self._lunar_cache: tuple = ("", "")  # (日期键, 农历文本)
+
+        self.apply_settings()
         self._tick()
 
-    def _apply_style(self) -> None:
-        if self.big:
-            self.setFixedSize(300, 152)
-            self.time_label.setStyleSheet(
-                "color:#ffffff;font-size:62px;font-weight:bold;background:transparent;")
-            self.date_label.setStyleSheet(
-                "color:#ffffff;font-size:16px;background:transparent;")
-        else:
-            self.setFixedSize(190, 108)
-            self.time_label.setStyleSheet(
-                "color:#ffffff;font-size:34px;font-weight:bold;background:transparent;")
-            self.date_label.setStyleSheet(
-                "color:#ffffff;font-size:14px;background:transparent;")
+    # ------------------------------------------------------------ 外观
+    def _apply_theme(self, t: theme_mod.Theme) -> None:
+        self.time_label.setStyleSheet(
+            f"color:{t.text};background:transparent;")
+        self.date_label.setStyleSheet(
+            f"color:{t.text};background:transparent;")
+        self.lunar_label.setStyleSheet(
+            f"color:{t.text_dim};background:transparent;")
+        self._rescale_fonts()
 
+    def _rescale_fonts(self) -> None:
+        h = max(1, self.height())
+        time_px = max(16, min(140, int(h * 0.36)))
+        date_px = max(9, min(26, int(h * 0.115)))
+        lunar_px = max(8, min(24, int(h * 0.10)))
+
+        f = self.time_label.font()
+        f.setPixelSize(time_px)
+        f.setBold(True)
+        self.time_label.setFont(f)
+
+        f = self.date_label.font()
+        f.setPixelSize(date_px)
+        f.setBold(False)
+        self.date_label.setFont(f)
+
+        f = self.lunar_label.font()
+        f.setPixelSize(lunar_px)
+        f.setBold(False)
+        self.lunar_label.setFont(f)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._rescale_fonts()
+
+    # ------------------------------------------------------------ 内容
     def _tick(self) -> None:
         now = time.localtime()
         self.time_label.setText(time.strftime("%H:%M:%S", now))
@@ -76,20 +102,26 @@ class ClockWidget(BaseWidget):
         if big == self.big:
             return
         self.big = big
-        self._apply_style()
+        w, h = (300, 152) if big else (190, 108)
+        self.resize(w, h)
+        self._rescale_fonts()
+        self._persist_geometry()
 
-    def _make_menu(self):
-        menu = super()._make_menu()
-        menu.addSeparator()
-        act = QAction("大字体显示" if not self.big else "常规字体", menu)
-        act.triggered.connect(self._toggle_big)
-        menu.addAction(act)
-        return menu
+    # ------------------------------------------------------------ 菜单
+    def _extra_menu(self, menu: QMenu) -> None:
+        self._act_big = QAction("大字体显示", menu)
+        self._act_big.triggered.connect(self._toggle_big)
+        menu.addAction(self._act_big)
+
+    def _sync_extra_menu(self) -> None:
+        act = getattr(self, "_act_big", None)
+        if act is not None:
+            act.setText("常规字体" if self.big else "大字体显示")
 
     def _toggle_big(self) -> None:
         self.set_big(not self.big)
         if self.on_big_change:
             try:
                 self.on_big_change(self.big)
-            except Exception:
+            except Exception:  # noqa: BLE001 回调失败不影响组件本身
                 pass

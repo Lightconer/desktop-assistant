@@ -19,6 +19,8 @@ def main() -> int:
 
     from assistant.config import AppConfig
     from assistant.ui.main_window import MainWindow
+    from assistant.ui_state import UiState
+    from assistant.widgets.base_widget import BaseWidget
     from assistant.widgets.side_panel import SidePanel
     from assistant.widgets.clock_widget import ClockWidget
     from assistant.widgets.weather_widget import WeatherWidget
@@ -32,12 +34,14 @@ def main() -> int:
     app.setQuitOnLastWindowClosed(False)
 
     cfg = AppConfig()
-    win = MainWindow(cfg)
+    ui = UiState(cfg)
+    win = MainWindow(cfg, ui)
     win.show()
 
     # ---------------- 小组件管理 ----------------
     class WidgetManager:
-        def __init__(self):
+        def __init__(self, ui_state: UiState):
+            self.ui = ui_state
             self.panel = None
             self.clock = None
             self.weather = None
@@ -46,6 +50,32 @@ def main() -> int:
             self.shelf = None
             self.todo = None
 
+        def _all(self):
+            return (self.panel, self.clock, self.weather, self.monitor,
+                    self.ball, self.shelf, self.todo)
+
+        def refresh_appearance(self) -> None:
+            """主题 / 透明度变化后统一刷新（含悬浮球）。"""
+            for w in self._all():
+                if w is None:
+                    continue
+                try:
+                    w.apply_settings()
+                except RuntimeError:
+                    pass
+
+        def reset_widget_layout(self) -> None:
+            """清空位置记忆并重建全部组件，回到默认布局。"""
+            self.ui.reset_layout()
+            BaseWidget._place_index = 0
+            for attr in ("panel", "clock", "weather", "monitor",
+                         "ball", "shelf", "todo"):
+                w = getattr(self, attr)
+                if w is not None:
+                    w.close()
+                    setattr(self, attr, None)
+            self.sync()
+
         def sync(self, weather_city: str = None) -> None:
             wg = cfg.get("widgets")
             city = weather_city or cfg.get("weather_city", "石家庄")
@@ -53,7 +83,7 @@ def main() -> int:
             def close_persist(key: str):
                 """小组件点关闭 → 持久化关闭该组件并同步。
 
-                闭包仅用于类型提示，实际以信号携带的 key 为准，避免混淆。
+                闭包仅用于默认值，实际以信号携带的 key 为准，避免混淆。
                 """
                 return lambda k: (cfg.set_nested("widgets", k or key, False),
                                   self.sync())
@@ -61,13 +91,16 @@ def main() -> int:
             # 侧边面板（360 风格统一入口）
             if wg.get("panel", True):
                 if self.panel is None:
-                    self.panel = SidePanel(win.desktop_dir, win.rules)
+                    self.panel = SidePanel(win.desktop_dir, win.rules, ui=self.ui)
                     self.panel.toolRequested.connect(win.focus_tab)
                     self.panel.organizeRequested.connect(self._run_organize)
                     self.panel.closeRequested.connect(close_persist("panel"))
                     self.panel.message.connect(win._append_log)
                     self.panel.show()
-                    self.panel.dock_right()
+                    # 首次使用（没有位置记忆）时贴右侧停靠
+                    if self.ui.load_geometry("panel") is None:
+                        self.panel.dock_right()
+                        self.panel.save_geometry()
             else:
                 if self.panel:
                     self.panel.close(); self.panel = None
@@ -77,7 +110,8 @@ def main() -> int:
                 if self.clock is None:
                     self.clock = ClockWidget(
                         big=bool(cfg.get("clock_big", False)),
-                        on_big_change=lambda b: cfg.set("clock_big", b))
+                        on_big_change=lambda b: cfg.set("clock_big", b),
+                        ui=self.ui)
                     self.clock.closeRequested.connect(close_persist("clock"))
                     self.clock.show()
             else:
@@ -89,7 +123,7 @@ def main() -> int:
                 if self.weather is None or (weather_city and self.weather.city != city):
                     if self.weather:
                         self.weather.close()
-                    self.weather = WeatherWidget(city)
+                    self.weather = WeatherWidget(city, ui=self.ui)
                     self.weather.closeRequested.connect(close_persist("weather"))
                     self.weather.show()
             else:
@@ -99,7 +133,7 @@ def main() -> int:
             # 监控
             if wg.get("monitor", True):
                 if self.monitor is None:
-                    self.monitor = MonitorWidget()
+                    self.monitor = MonitorWidget(ui=self.ui)
                     self.monitor.closeRequested.connect(close_persist("monitor"))
                     self.monitor.show()
             else:
@@ -109,7 +143,8 @@ def main() -> int:
             # 悬浮球
             if wg.get("ball", True):
                 if self.ball is None:
-                    self.ball = FloatingBall(menu_builder=lambda: build_ball_menu())
+                    self.ball = FloatingBall(
+                        menu_builder=lambda: build_ball_menu(), ui=self.ui)
                     self.ball.show()
             else:
                 if self.ball:
@@ -118,7 +153,8 @@ def main() -> int:
             # 收纳盒
             if wg.get("shelf", True):
                 if self.shelf is None:
-                    self.shelf = ShelfWidget(win.desktop_dir, win.rules, log_cb=win._append_log)
+                    self.shelf = ShelfWidget(win.desktop_dir, win.rules,
+                                             log_cb=win._append_log, ui=self.ui)
                     self.shelf.message.connect(win._append_log)
                     self.shelf.closeRequested.connect(close_persist("shelf"))
                     self.shelf.show()
@@ -129,7 +165,7 @@ def main() -> int:
             # 事项清单
             if wg.get("todo", True):
                 if self.todo is None:
-                    self.todo = TodoWidget()
+                    self.todo = TodoWidget(ui=self.ui)
                     self.todo.closeRequested.connect(close_persist("todo"))
                     self.todo.show()
             else:
@@ -178,10 +214,13 @@ def main() -> int:
         menu.addAction(quit_act)
         return menu
 
-    mgr = WidgetManager()
+    mgr = WidgetManager(ui)
     mgr.sync()
+    # 主题 / 透明度变化 → 全部组件（含悬浮球）立即刷新外观
+    ui.subscribe(mgr.refresh_appearance)
     # 设置页改动（含天气城市）后同步小组件
     win.widgetPrefsChanged.connect(lambda: mgr.sync(weather_city=cfg.get("weather_city", "石家庄")))
+    win.layoutReset.connect(mgr.reset_widget_layout)
 
     # ---------------- 系统托盘 ----------------
     tray = QSystemTrayIcon(app)
@@ -194,6 +233,7 @@ def main() -> int:
         ("一键加速", lambda: (win.showNormal(), win.raise_(), win.activateWindow(), win._accelerate())),
         ("检查更新", lambda: (win.showNormal(), win.raise_(), win.activateWindow(),
                               win.check_update_manual())),
+        ("重置组件布局", lambda: mgr.reset_widget_layout()),
     ):
         act = QAction(text, tmenu)
         act.triggered.connect(fn)

@@ -48,6 +48,9 @@ jobs:
       - name: Run logic tests
         run: python test_logic.py
 
+      - name: Run UI smoke test (offscreen)
+        run: python test_ui.py
+
       - name: Generate app icon
         run: python build_icon.py
 
