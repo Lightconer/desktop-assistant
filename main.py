@@ -154,6 +154,8 @@ def main() -> int:
             ("一键整理桌面", lambda: (win.showNormal(), win.raise_(), win.activateWindow(), win._organize())),
             ("一键加速", lambda: (win.showNormal(), win.raise_(), win.activateWindow(), win._accelerate())),
             ("回收站", lambda: (win.showNormal(), win.raise_(), win.activateWindow())),
+            ("检查更新", lambda: (win.showNormal(), win.raise_(), win.activateWindow(),
+                                  win.check_update_manual())),
         ):
             act = QAction(text, menu)
             act.triggered.connect(fn)
@@ -190,6 +192,8 @@ def main() -> int:
         ("显示主界面", lambda: (win.showNormal(), win.raise_(), win.activateWindow())),
         ("一键整理桌面", lambda: (win.showNormal(), win.raise_(), win.activateWindow(), win._organize())),
         ("一键加速", lambda: (win.showNormal(), win.raise_(), win.activateWindow(), win._accelerate())),
+        ("检查更新", lambda: (win.showNormal(), win.raise_(), win.activateWindow(),
+                              win.check_update_manual())),
     ):
         act = QAction(text, tmenu)
         act.triggered.connect(fn)

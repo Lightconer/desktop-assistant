@@ -25,6 +25,21 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt pyinstaller
 
+      # tag 构建时把 tag 版本写入代码，使 exe 内版本号与 Release 完全一致，
+      # 远程更新据此判断是否需要升级。
+      - name: Set version from tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          TAG="${{ github.ref_name }}"
+          VER="${TAG#v}"
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "标签不是三段式版本号：$TAG" >&2
+            exit 1
+          fi
+          printf 'CURRENT_VERSION = "%s"\n' "$VER" > assistant/version.py
+          echo "发布版本：$VER"
+
       - name: Run logic tests
         run: python test_logic.py
 

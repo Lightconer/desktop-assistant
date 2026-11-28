@@ -37,6 +37,11 @@ DEFAULTS: Dict[str, Any] = {
         "interval": 600,         # 轮播间隔（秒）
     },
     "auto_start": False,         # 开机自启
+    "update": {
+        "check_on_start": True,  # 启动后静默检查更新
+        "skip_version": "",      # 用户选择跳过的版本号，不再提示
+        "last_check": "",        # 上次检查时间
+    },
 }
 
 

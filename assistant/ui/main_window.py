@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 from typing import Optional
 
@@ -13,9 +14,11 @@ from PySide6.QtCore import QFileSystemWatcher
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -24,6 +27,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QPlainTextEdit,
     QSpinBox,
@@ -45,6 +49,17 @@ from ..shutdown_timer import ACTIONS as SHUTDOWN_ACTIONS
 from ..shutdown_timer import Countdown, cancel as shutdown_cancel, execute as shutdown_execute, supported as shutdown_supported
 from ..search import search_files
 from ..fast_search import FastIndex, EverythingBackend, default_roots as index_roots
+from ..updater import (
+    UpdateCheck,
+    UpdateCancelled,
+    can_self_update,
+    check_for_update,
+    current_version,
+    download_update,
+    format_size,
+    launch_update_script,
+    prepare_update,
+)
 from .rule_dialog import RuleDialog
 
 
@@ -203,6 +218,51 @@ class _EverythingSearchThread(QThread):
         self.done.emit(self.backend.search(self.keyword, self.limit))
 
 
+class _UpdateCheckThread(QThread):
+    """后台查询 GitHub 最新版本，避免网络请求阻塞界面。"""
+    result = Signal(object)
+
+    def __init__(self, current: str):
+        super().__init__()
+        self.current = current
+
+    def run(self):
+        try:
+            res = check_for_update(current=self.current)
+        except Exception as e:  # 兜底：线程里的异常绝不允许逃逸
+            res = UpdateCheck(ok=False, current=self.current,
+                              error=f"检查更新失败：{e}")
+        self.result.emit(res)
+
+
+class _UpdateDownloadThread(QThread):
+    """下载新版安装包，支持进度上报与取消。"""
+    progress = Signal(int, int)   # 已下载字节, 总字节
+    done = Signal(str)            # 本地安装包路径
+    failed = Signal(str)          # 失败原因
+
+    def __init__(self, release):
+        super().__init__()
+        self.release = release
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        try:
+            path = download_update(
+                self.release,
+                on_progress=lambda done, total: self.progress.emit(done, total),
+                cancel=self._cancel.is_set,
+            )
+            self.done.emit(path)
+        except UpdateCancelled:
+            self.failed.emit("已取消下载")
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
 class MainWindow(QMainWindow):
     widgetPrefsChanged = Signal()
     wallChanged = Signal(str)   # 壁纸轮播线程 → 主线程安全通知
@@ -224,6 +284,10 @@ class MainWindow(QMainWindow):
         self._everything_search_thread = None
         self._everything_check = None
         self._organize_thread = None
+        self._update_check_thread = None
+        self._update_download_thread = None
+        self._update_progress = None
+        self._update_manual = False
 
         self.setWindowTitle("桌面助手")
         self.resize(980, 680)
@@ -233,6 +297,8 @@ class MainWindow(QMainWindow):
         self._load_settings()
         self.scan_organize()
         self._init_fast_search()
+        # 启动后延迟静默检查更新：有新版才提示，不打扰日常使用
+        QTimer.singleShot(2500, self.maybe_check_update_on_start)
 
     _TAB_INDEX = {"organize": 0, "accelerate": 1, "recycle": 2, "apps": 3,
                   "search": 4, "wallpaper": 5, "shutdown": 6, "settings": 7}
@@ -253,7 +319,15 @@ class MainWindow(QMainWindow):
                    getattr(self, "_index_search_thread", None), self._accel_thread,
                    self._apps_thread, self._everything_search_thread,
                    getattr(self, "_everything_check", None),
-                   getattr(self, "_organize_thread", None))
+                   getattr(self, "_organize_thread", None),
+                   getattr(self, "_update_check_thread", None),
+                   getattr(self, "_update_download_thread", None))
+        if getattr(self, "_update_progress", None):
+            try:
+                self._update_progress.close()
+            except Exception:
+                pass
+            self._update_progress = None
         # 先并行发出停止请求，再统一等待，避免逐个 wait 串行阻塞
         running = [th for th in threads if th and th.isRunning()]
         for th in running:
@@ -790,12 +864,36 @@ class MainWindow(QMainWindow):
         self.auto_start_cb = QCheckBox("开机自动启动")
         root.addWidget(self.auto_start_cb)
 
+        root.addWidget(self._build_update_group())
+
         save_btn = QPushButton("保存设置")
         save_btn.setStyleSheet("font-weight:bold;padding:6px 18px;")
         save_btn.clicked.connect(self._save_settings)
         root.addWidget(save_btn)
         root.addStretch(1)
         return w
+
+    def _build_update_group(self) -> QWidget:
+        """软件更新区域：显示版本、手动检查、下载并自替换。"""
+        box = QGroupBox("软件更新")
+        lay = QVBoxLayout(box)
+
+        row = QHBoxLayout()
+        self.version_label = QLabel(f"当前版本：v{current_version()}")
+        row.addWidget(self.version_label)
+        row.addStretch(1)
+        self.update_btn = QPushButton("检查更新")
+        self.update_btn.clicked.connect(self.check_update_manual)
+        row.addWidget(self.update_btn)
+        lay.addLayout(row)
+
+        self.auto_update_cb = QCheckBox("启动时自动检查更新")
+        lay.addWidget(self.auto_update_cb)
+
+        self.update_status = QLabel("")
+        self.update_status.setWordWrap(True)
+        lay.addWidget(self.update_status)
+        return box
 
     def _load_settings(self) -> None:
         wg = self.cfg.get("widgets")
@@ -810,6 +908,8 @@ class MainWindow(QMainWindow):
         self.auto_start_cb.setChecked(bool(self.cfg.get("auto_start", False)))
         self.watch_cb.setChecked(bool(self.cfg.get("auto_watch", False)))
         self.dry_cb.setChecked(bool(self.cfg.get("dry_run", True)))
+        upd = self.cfg.get("update") or {}
+        self.auto_update_cb.setChecked(bool(upd.get("check_on_start", True)))
 
     def _save_settings(self) -> None:
         for key, cb in (("panel", self.wg_panel_cb), ("ball", self.wg_ball_cb),
@@ -819,12 +919,201 @@ class MainWindow(QMainWindow):
             self.cfg.set_nested("widgets", key, cb.isChecked())
         self.cfg.set("weather_city", self.city_input.text().strip() or "石家庄")
         self.cfg.set("auto_start", self.auto_start_cb.isChecked())
+        self.cfg.set_nested("update", "check_on_start", self.auto_update_cb.isChecked())
         try:
             set_auto_start(self.auto_start_cb.isChecked())
         except Exception as e:
             self._append_log(f"设置开机自启失败：{e}")
         self.widgetPrefsChanged.emit()
         QMessageBox.information(self, "完成", "设置已保存。")
+
+    # ------------------------------------------------------------ 远程更新
+    def check_update_manual(self) -> None:
+        """用户主动检查更新（设置页按钮、托盘、悬浮球菜单都走这里）。"""
+        self._start_update_check(manual=True)
+
+    def maybe_check_update_on_start(self) -> None:
+        """启动后静默检查一次：只有发现新版本才提示，避免打扰日常使用。"""
+        if not (self.cfg.get("update") or {}).get("check_on_start", True):
+            return
+        self._start_update_check(manual=False)
+
+    def _start_update_check(self, manual: bool) -> None:
+        if self._update_check_thread and self._update_check_thread.isRunning():
+            if manual:
+                toast_like(self, "正在检查更新，请稍候。")
+            return
+        self._update_manual = manual
+        if manual:
+            self.update_btn.setEnabled(False)
+            self.update_status.setText("正在连接 GitHub 检查更新…")
+        self._update_check_thread = _UpdateCheckThread(current_version())
+        self._update_check_thread.result.connect(self._on_update_checked)
+        self._update_check_thread.finished.connect(self._update_check_thread.deleteLater)
+        self._update_check_thread.start()
+
+    def _on_update_checked(self, res) -> None:
+        manual = self._update_manual
+        self.update_btn.setEnabled(True)
+        self.cfg.set_nested("update", "last_check", time.strftime("%Y-%m-%d %H:%M"))
+
+        if not res.ok:
+            self.update_status.setText(f"检查失败：{res.error}")
+            if manual:
+                QMessageBox.warning(self, "检查更新失败", res.error or "未知错误")
+            return
+        if res.latest is None:
+            self.update_status.setText(f"当前 v{res.current}，{res.error or '暂无可用版本'}")
+            if manual:
+                QMessageBox.information(self, "检查更新", res.error or "暂无可用版本。")
+            return
+
+        info = res.latest
+        if not res.has_update:
+            self.update_status.setText(f"已是最新版本（v{res.current}）")
+            if manual:
+                QMessageBox.information(self, "检查更新",
+                                        f"当前已是最新版本 v{res.current}。")
+            return
+
+        skipped = (self.cfg.get("update") or {}).get("skip_version", "")
+        if not manual and skipped == info.version:
+            self.update_status.setText(f"发现 v{info.version}（已按设置跳过）")
+            return
+
+        self.update_status.setText(f"发现新版本 v{info.version}（当前 v{res.current}）")
+        self._prompt_update(info, res.current)
+
+    def _prompt_update(self, info, current: str) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle("发现新版本")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"发现新版本 v{info.version}")
+        detail = [f"当前版本：v{current}",
+                  f"最新版本：v{info.version}",
+                  f"安装包：{info.asset_name}（{format_size(info.asset_size)}）"]
+        if info.published_at:
+            detail.append(f"发布时间：{info.published_at}")
+        notes = (info.notes or "").strip()
+        if notes:
+            if len(notes) > 1200:
+                notes = notes[:1200] + "\n…（完整说明请见发布页）"
+            detail.extend(["", "更新说明：", notes])
+        box.setInformativeText("\n".join(detail))
+
+        dl_btn = box.addButton("下载并更新", QMessageBox.ButtonRole.AcceptRole)
+        page_btn = box.addButton("打开发布页", QMessageBox.ButtonRole.ActionRole)
+        skip_btn = box.addButton("跳过此版本", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(dl_btn)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked is dl_btn:
+            self._start_update_download(info)
+        elif clicked is page_btn:
+            QDesktopServices.openUrl(QUrl(info.page_url))
+        elif clicked is skip_btn:
+            self.cfg.set_nested("update", "skip_version", info.version)
+            self.update_status.setText(f"已跳过 v{info.version}")
+            toast_like(self, "已跳过该版本，手动检查更新时仍会提示")
+
+    def _start_update_download(self, info) -> None:
+        if self._update_download_thread and self._update_download_thread.isRunning():
+            toast_like(self, "正在下载更新，请稍候。")
+            return
+        prog = QProgressDialog("正在下载新版本…", "取消", 0, 100, self)
+        prog.setWindowTitle("下载更新")
+        prog.setWindowModality(Qt.WindowModality.WindowModal)
+        prog.setAutoClose(False)
+        prog.setAutoReset(False)
+        prog.setMinimumDuration(0)
+        prog.setValue(0)
+        self._update_progress = prog
+
+        th = _UpdateDownloadThread(info)
+        th.progress.connect(self._on_update_progress)
+        th.done.connect(self._on_update_downloaded)
+        th.failed.connect(self._on_update_failed)
+        th.finished.connect(th.deleteLater)
+        prog.canceled.connect(th.cancel)
+        self._update_download_thread = th
+        self.update_btn.setEnabled(False)
+        self.update_status.setText("正在下载新版本…")
+        th.start()
+        prog.show()
+
+    def _on_update_progress(self, done: int, total: int) -> None:
+        prog = self._update_progress
+        if not prog:
+            return
+        if total > 0:
+            prog.setMaximum(100)
+            prog.setValue(min(100, int(done * 100 / total)))
+            prog.setLabelText(
+                f"正在下载新版本… {format_size(done)} / {format_size(total)}")
+        else:
+            # 总量未知时用忙碌指示，避免进度条显示错误百分比
+            prog.setMaximum(0)
+            prog.setLabelText(f"正在下载新版本… {format_size(done)}")
+
+    def _close_update_progress(self) -> None:
+        prog, self._update_progress = self._update_progress, None
+        if prog:
+            try:
+                prog.close()
+            except Exception:
+                pass
+
+    def _on_update_downloaded(self, path: str) -> None:
+        self.update_btn.setEnabled(True)
+        self._close_update_progress()
+        self.update_status.setText(f"新版本已下载：{os.path.basename(path)}")
+
+        if not can_self_update():
+            QMessageBox.information(
+                self, "下载完成",
+                "安装包已下载到：\n"
+                f"{path}\n\n"
+                "当前是源码运行或非 Windows 环境，无法自动替换。\n"
+                "请退出程序后，用该文件替换现有的 exe。")
+            return
+
+        ret = QMessageBox.question(
+            self, "更新就绪",
+            "新版本已下载完成。\n\n是否立即退出程序，自动替换并重启？")
+        if ret != QMessageBox.StandardButton.Yes:
+            self.update_status.setText("已下载完成，可在退出后手动替换")
+            return
+        self._apply_update(path)
+
+    def _apply_update(self, new_exe: str) -> None:
+        try:
+            script = prepare_update(new_exe)
+        except Exception as e:
+            QMessageBox.critical(
+                self, "更新失败",
+                f"无法准备更新脚本：\n{e}\n\n安装包已下载到：\n{new_exe}")
+            return
+        if not launch_update_script(script):
+            QMessageBox.critical(
+                self, "更新失败",
+                "无法启动更新脚本，请手动替换。\n\n安装包位置：\n" + new_exe)
+            return
+        toast_like(self, "程序将退出，替换完成后自动重启…")
+        app = QApplication.instance()
+        if app:
+            app.quit()
+
+    def _on_update_failed(self, msg: str) -> None:
+        self.update_btn.setEnabled(True)
+        self._close_update_progress()
+        if msg == "已取消下载":
+            self.update_status.setText("已取消下载")
+            toast_like(self, "已取消下载更新")
+            return
+        self.update_status.setText(f"下载失败：{msg}")
+        QMessageBox.warning(self, "下载失败", msg)
 
     def scan_organize(self) -> None:
         self.organizer.desktop_dir = self.desktop_dir

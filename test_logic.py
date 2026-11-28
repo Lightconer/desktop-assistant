@@ -307,6 +307,95 @@ def main():
     with open(todo21, encoding="utf-8") as tf:
         check(_json.load(tf)[0]["done"] is True, "共享存储正确持久化到磁盘")
 
+    print("== 22. 远程更新 ==")
+    from unittest.mock import patch as _patch
+    import urllib.error as _urlerr
+    from assistant import updater as U
+
+    vcases = {
+        "v1.2.3": (1, 2, 3),
+        "1.2": (1, 2, 0),
+        "1.2.3-beta.1": (1, 2, 3),
+        "  V2.0  ": (2, 0, 0),
+        "beta": (0, 0, 0),
+        "": (0, 0, 0),
+    }
+    check(all(U.parse_version(k) == v for k, v in vcases.items()), "版本号解析正确")
+    check(U.is_newer("1.2.0", "1.1.0"), "识别更高版本")
+    check(not U.is_newer("v1.1.0", "1.1.0"), "同版本不算更新")
+    check(U.is_newer("1.10.0", "1.9.0"), "版本号按数值而非字典序比较")
+    check(U.current_version().count(".") == 2, "当前版本号为三段式")
+
+    assets22 = [
+        {"name": "notes.txt", "size": 1,
+         "browser_download_url": "https://github.com/a/n.txt"},
+        {"name": "DesktopAssistant.exe", "size": 10,
+         "browser_download_url": "https://github.com/a/b/releases/download/v1/DesktopAssistant.exe"},
+    ]
+    picked22 = U._pick_asset(assets22)
+    check(picked22 is not None and picked22["name"] == "DesktopAssistant.exe",
+          "资产选择优先取 exe")
+    check(U._pick_asset([{"name": "a.zip"}]) is None, "没有 exe 时不误选其他类型")
+
+    rel22 = U._to_release({
+        "tag_name": "v1.3.0", "name": "v1.3.0", "body": "修复若干问题",
+        "published_at": "2026-11-28T04:00:00Z", "html_url": "https://github.com/x/y",
+        "assets": assets22,
+    })
+    check(rel22 is not None and rel22.version == "1.3.0", "解析 Release 版本")
+    check(U._to_release({"tag_name": "v9.9.9", "assets": [
+        {"name": "a.exe", "browser_download_url": "https://evil.example.com/a.exe"}]
+    }) is None, "拒绝非 GitHub 域名的下载地址")
+    check(U._to_release({"tag_name": "v9.9.9", "assets": [
+        {"name": "a.exe", "browser_download_url": "http://github.com/a.exe"}]
+    }) is None, "拒绝非 https 的下载地址")
+
+    check(U._safe_filename("../../evil.exe") == "evil.exe", "下载文件名防目录穿越")
+    check(U._safe_filename("a b/c.exe") == "c.exe", "下载文件名只取 basename")
+    check(U.format_size(0) == "未知大小" and U.format_size(1536) == "1.5 KB",
+          "文件大小格式化")
+
+    script22 = U.build_update_script(
+        r"C:\tmp\new.exe", r"C:\app\DesktopAssistant.exe", retries=7)
+    check("move /y" in script22 and 'start ""' in script22,
+          "更新脚本包含替换与重启命令")
+    check("GEQ 7" in script22, "更新脚本重试次数可配置")
+    check("set /a TRIES+=1" in script22 and "%TRIES%" in script22,
+          "更新脚本有重试计数防止死循环")
+    try:
+        U.build_update_script('C:\\a"b.exe', r"C:\c.exe")
+        check(False, "拒绝含引号的路径")
+    except ValueError:
+        check(True, "拒绝含引号的路径")
+
+    # 网络异常不抛异常，转为可读错误
+    with _patch.object(U, "_fetch_json", side_effect=_urlerr.URLError("offline")):
+        res22 = U.check_for_update(current="1.0.0", timeout=0.1)
+    check(res22.ok is False and "网络" in res22.error, "网络异常时返回错误信息而不崩溃")
+    check(not res22.has_update, "检查失败时不会误报有更新")
+
+    with _patch.object(U, "_fetch_json",
+                       return_value={"tag_name": "v1.4.0", "assets": assets22}):
+        res22b = U.check_for_update(current="1.0.0", timeout=0.1)
+    check(res22b.ok and res22b.has_update and res22b.latest.version == "1.4.0",
+          "发现更高版本时 has_update 为真")
+
+    with _patch.object(U, "_fetch_json",
+                       return_value={"tag_name": "v1.0.0", "assets": assets22}):
+        res22c = U.check_for_update(current="1.2.0", timeout=0.1)
+    check(res22c.ok and not res22c.has_update, "本地版本更高时不提示更新")
+
+    with _patch.object(U, "_fetch_json", side_effect=_urlerr.HTTPError(
+            "https://api.github.com/x", 404, "Not Found", {}, None)):
+        res22d = U.check_for_update(current="1.0.0", timeout=0.1)
+    check(res22d.ok and res22d.latest is None, "没有发布版本时优雅降级")
+
+    # 跳过版本：只有自动检查才受 skip_version 影响（这里验证配置能存住）
+    c22 = AppConfig(os.path.join(tmp, "cfg_update.json"))
+    c22.set_nested("update", "skip_version", "1.4.0")
+    check(AppConfig(os.path.join(tmp, "cfg_update.json")).get("update")["skip_version"]
+          == "1.4.0", "跳过版本可持久化")
+
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n结果: 通过 {PASS} 项, 失败 {FAIL} 项")
     return 1 if FAIL else 0
