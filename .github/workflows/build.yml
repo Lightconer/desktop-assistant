@@ -6,13 +6,15 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-# 最小权限：默认只读，仅发布 Release 步骤提升为写权限
+# 默认只读；仅发布 Release 的 job 单独申请写权限
 permissions:
   contents: read
 
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -59,10 +61,21 @@ jobs:
           name: DesktopAssistant-windows-exe
           path: dist/DesktopAssistant.exe
 
-      - name: Publish Release (tag only)
-        if: startsWith(github.ref, 'refs/tags/')
-        permissions:
-          contents: write
+  # 发布单独成 job：构建过程全程只读，只有这里需要写仓库权限
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built exe
+        uses: actions/download-artifact@v4
+        with:
+          name: DesktopAssistant-windows-exe
+          path: dist
+
+      - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
           files: dist/DesktopAssistant.exe
