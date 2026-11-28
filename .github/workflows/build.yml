@@ -40,6 +40,9 @@ jobs:
             exit 1
           fi
           printf 'CURRENT_VERSION = "%s"\n' "$VER" > assistant/version.py
+          # 自校验：注入失败就让构建立刻失败，避免产出「版本号与 tag 不一致」的 exe，
+          # 那样客户端会反复收到同一条更新提示
+          python -c "import sys; sys.path.insert(0, '.'); from assistant.version import CURRENT_VERSION as v; sys.exit(0 if v == '$VER' else 1)"
           echo "发布版本：$VER"
 
       - name: Run logic tests
