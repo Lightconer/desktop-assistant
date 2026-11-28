@@ -15,6 +15,14 @@ import shutil
 import sys
 import tempfile
 
+# 部分 CI 控制台的默认编码不是 UTF-8，打印中文会抛 UnicodeEncodeError 直接中断
+# 整个测试流程（连末尾的 ::error:: 兜底也会二次崩溃）；统一按 UTF-8 输出。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 # 必须在导入任何 Qt 模块之前指定：无显示器环境（CI）也能跑
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # 隔离用户目录：配置、规则、待办、搜索索引都落到临时 HOME
