@@ -7,8 +7,17 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# 部分 CI 控制台的默认编码不是 UTF-8，打印中文会抛 UnicodeEncodeError 直接中断
+# 整个测试流程；这里统一按 UTF-8 输出，无法编码的字符降级为占位符而不是崩溃。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 PASS = 0
 FAIL = 0
+FAILED_ITEMS = []
 
 def check(cond, msg):
     global PASS, FAIL
@@ -17,6 +26,7 @@ def check(cond, msg):
         print(f"  OK  {msg}")
     else:
         FAIL += 1
+        FAILED_ITEMS.append(msg)
         print(f"  FAIL  {msg}")
 
 def main():
@@ -398,7 +408,18 @@ def main():
 
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n结果: 通过 {PASS} 项, 失败 {FAIL} 项")
+    if FAILED_ITEMS:
+        # GitHub Actions 会把 ::error:: 行收进构建注解，不必翻完整日志就能定位失败项
+        print("::error::失败项：" + "；".join(FAILED_ITEMS[:20]))
     return 1 if FAIL else 0
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except BaseException as exc:  # 兜底：异常也要在 CI 里留下可读线索
+        import traceback
+        traceback.print_exc()
+        print(f"::error::测试执行异常：{exc}")
+        sys.exit(1)
